@@ -53,7 +53,7 @@ def ideation():  # WF-01, dijalankan mingguan
                 'Videonya akan dikirim satu per satu ke sini.')
 
 
-def step_research_script(limit=3):  # WF-02
+def step_research_script(limit=1):  # WF-02
     items = SB.table('content_items').select('*').in_('status', ['SELECTED', 'RESEARCHED', 'REVISE']).limit(limit).execute().data
     for c in items:
         cid, meta = c['id'], (c.get('meta') or {})
