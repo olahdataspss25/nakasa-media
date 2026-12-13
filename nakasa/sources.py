@@ -28,9 +28,9 @@ def gather_sources(topic, pillar, queries=None):
     try:
         if queries:
             for q in (queries.get('id') or [])[:3]:
-                src += wiki('id', q, n=1, chars=4000)
+                src += wiki('id', q, n=1, chars=6000)
             for q in (queries.get('en') or [])[:2]:
-                src += wiki('en', q, n=1, chars=4000)
+                src += wiki('en', q, n=1, chars=6000)
         if len(src) < 2:  # cadangan: pakai judul topik
             src += wiki('id', topic) + wiki('en', topic)
     except Exception as e:

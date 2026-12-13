@@ -53,7 +53,7 @@ def ideation():  # WF-01, dijalankan mingguan
                 'Videonya akan dikirim satu per satu ke sini.')
 
 
-def step_research_script(limit=1):  # WF-02
+def step_research_script(limit=3):  # WF-02
     items = SB.table('content_items').select('*').in_('status', ['SELECTED', 'RESEARCHED', 'REVISE']).limit(limit).execute().data
     for c in items:
         cid, meta = c['id'], (c.get('meta') or {})
@@ -118,9 +118,10 @@ def step_produce(limit=1):  # WF-04 + WF-05 (QA)
                  .order('version', desc=True).limit(1).execute().data[0])
             vis = llm('visual_director', {'topic': title, 'pillar': c['pillar'], 'scenes': s['scenes']})['scenes']
             hc = llm('hook_caption', {'topic': title, 'script': s['script']})
-            out, used = media.render(s['scenes'], vis, work)
+            seed = int(cid.replace('-', '')[:6], 16)  # seed sama per video agar gaya kartun konsisten
+            out, used = media.render(s['scenes'], vis, work, seed)
             dur, mb = media.duration(out), os.path.getsize(out) / 1e6
-            if not 20 <= dur <= 60 or mb > 45:  # QA otomatis
+            if not 25 <= dur <= 90 or mb > 45:  # QA otomatis
                 set_status(cid, 'FAILED')
                 tg_send('QA gagal: ' + title + ' | durasi ' + str(round(dur)) + ' dtk, ' + str(round(mb)) + ' MB')
                 continue

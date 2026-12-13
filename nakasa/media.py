@@ -1,16 +1,19 @@
-import os, re, glob, asyncio, subprocess
+import os, re, glob, base64, time, asyncio, subprocess
 import requests, edge_tts
 from .common import UA
 
 VOICE = os.getenv('TTS_VOICE') or 'id-ID-ArdiNeural'
-RATE = os.getenv('TTS_RATE') or '+5%'
-PEXELS = os.getenv('PEXELS_API_KEY', '')
-PIXABAY = os.getenv('PIXABAY_API_KEY', '')
+RATE = os.getenv('TTS_RATE') or '+10%'
+CF_ACCOUNT = os.getenv('CLOUDFLARE_ACCOUNT_ID', '')
+CF_TOKEN = os.getenv('CLOUDFLARE_API_TOKEN', '')
 Q = chr(39)  # tanda kutip tunggal, dipakai di dalam filter FFmpeg
-SUB_STYLE = ('FontName=DejaVu Sans,Bold=1,FontSize=12,Alignment=2,MarginV=45,Outline=2,Shadow=0,'
+# FontSize 8 = sekitar 53 piksel pada video 1080x1920; MarginV 55 = sekitar 370 piksel dari bawah
+SUB_STYLE = ('FontName=DejaVu Sans,Bold=1,FontSize=8,Alignment=2,MarginV=55,Outline=3,Shadow=0,'
              'PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000')
 ENC = ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p', '-an']
-SCALE = 'scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,fps=30,format=yuv420p'
+STYLE = ('flat 2D cartoon illustration, vector art style, bold clean outlines, bright cheerful colors, '
+         'simple shapes, cute friendly characters, consistent children book cartoon style, '
+         'no text, no letters, no numbers, no logos, no watermark, ')
 
 
 def sh(cmd, cwd=None):
@@ -39,72 +42,49 @@ def download(url, dest):
                 f.write(chunk)
 
 
-def pexels_clip(query, dest):
-    if not PEXELS:
+def cartoon_image(prompt, dest, seed):
+    """Gambar kartun dari Cloudflare Workers AI (FLUX.1 schnell), gratis 10.000 neuron per hari."""
+    if not (CF_ACCOUNT and CF_TOKEN):
         return None
-    r = requests.get('https://api.pexels.com/videos/search', headers={'Authorization': PEXELS},
-                     params={'query': query, 'orientation': 'portrait', 'per_page': 8}, timeout=30).json()
-    for v in r.get('videos', []):
-        files = [f for f in v['video_files']
-                 if f.get('file_type') == 'video/mp4' and f['height'] >= 1280 and f['height'] > f['width']]
-        if files:
-            f = min(files, key=lambda x: x['height'])
-            download(f['link'], dest)
-            return {'kind': 'video', 'path': dest, 'source': v['url'], 'license': 'Pexels License'}
+    url = ('https://api.cloudflare.com/client/v4/accounts/' + CF_ACCOUNT +
+           '/ai/run/@cf/black-forest-labs/flux-1-schnell')
+    for attempt in range(3):
+        try:
+            r = requests.post(url, headers={'Authorization': 'Bearer ' + CF_TOKEN}, timeout=120,
+                              json={'prompt': (STYLE + prompt)[:1900], 'steps': 5, 'seed': seed})
+            img = (r.json().get('result') or {}).get('image') if r.status_code == 200 else None
+            if img:
+                with open(dest, 'wb') as f:
+                    f.write(base64.b64decode(img))
+                return {'kind': 'image', 'path': dest, 'source': 'Cloudflare Workers AI (FLUX.1 schnell)',
+                        'license': 'AI-generated'}
+            print('gambar gagal (percobaan %d): %s' % (attempt + 1, r.text[:200]))
+        except Exception as e:
+            print('gambar error:', e)
+        time.sleep(6 * (attempt + 1))
     return None
 
 
-def pixabay_clip(query, dest):
-    if not PIXABAY:
-        return None
-    r = requests.get('https://pixabay.com/api/videos/', timeout=30,
-                     params={'key': PIXABAY, 'q': query, 'per_page': 10}).json()
-    for v in r.get('hits', []):
-        for size in ('large', 'medium'):
-            f = v.get('videos', {}).get(size, {})
-            if f.get('url') and f.get('height', 0) >= 720:
-                download(f['url'], dest)
-                return {'kind': 'video', 'path': dest, 'source': v['pageURL'],
-                        'license': 'Pixabay Content License'}
-    return None
-
-
-def commons_image(query, dest):
-    r = requests.get('https://commons.wikimedia.org/w/api.php', headers=UA, timeout=30, params={
-        'action': 'query', 'generator': 'search', 'gsrsearch': query + ' filetype:bitmap', 'gsrnamespace': 6,
-        'gsrlimit': 10, 'prop': 'imageinfo', 'iiprop': 'url|extmetadata|mime', 'iiurlwidth': 1600, 'format': 'json'}).json()
-    for p in r.get('query', {}).get('pages', {}).values():
-        ii = p['imageinfo'][0]
-        lic = ii.get('extmetadata', {}).get('LicenseShortName', {}).get('value', '')
-        if ii['mime'] in ('image/jpeg', 'image/png') and re.search(r'public domain|cc0', lic, re.I):
-            download(ii.get('thumburl') or ii['url'], dest)
-            return {'kind': 'image', 'path': dest, 'source': ii['descriptionurl'], 'license': lic}
-    return None
-
-
-def fetch_visual(scene, dest):
-    try:
-        if scene.get('type') == 'stock_video':
-            q = scene['prompt_or_query']
-            return pexels_clip(q, dest + '.mp4') or pixabay_clip(q, dest + '.mp4')
-        if scene.get('type') == 'archive_image':
-            return commons_image(scene['prompt_or_query'], dest + '.jpg')
-    except Exception as e:
-        print('visual gagal, pakai kartu teks:', e)
+def fetch_visual(scene, dest, seed=0):
+    # semua visual harus kartun; bila gagal, pakai latar warna polos (tidak pernah foto asli)
+    if scene.get('type') == 'cartoon' and scene.get('image_prompt'):
+        return cartoon_image(scene['image_prompt'], dest + '.jpg', seed)
     return None
 
 
 def make_segment(vis, d, out):
     t = '%.2f' % d
-    if vis and vis['kind'] == 'video':
-        sh(['ffmpeg', '-y', '-stream_loop', '-1', '-i', vis['path'], '-t', t, '-vf', SCALE] + ENC + [out])
-    elif vis and vis['kind'] == 'image':
-        frames = int(d * 30) + 1
-        zp = ('zoompan=z=' + Q + 'min(zoom+0.0006,1.12)' + Q + ':x=' + Q + 'iw/2-(iw/zoom/2)' + Q +
-              ':y=' + Q + 'ih/2-(ih/zoom/2)' + Q + ':d=' + str(frames) + ':s=1080x1920:fps=30')
-        vf = 'scale=1620:2880:force_original_aspect_ratio=increase,crop=1620:2880,' + zp + ',format=yuv420p'
-        sh(['ffmpeg', '-y', '-i', vis['path'], '-vf', vf, '-t', t] + ENC + [out])
-    else:  # cadangan: latar warna brand (teks ditampilkan oleh subtitle)
+    if vis and vis['kind'] == 'image':
+        # gambar kartun persegi di tengah atas, latar = gambar yang sama diburamkan, zoom pelan
+        zp = ('zoompan=z=' + Q + 'min(1+0.0007*on,1.14)' + Q + ':x=' + Q + 'iw/2-(iw/zoom/2)' + Q +
+              ':y=' + Q + 'ih/2-(ih/zoom/2)' + Q + ':d=1:s=1080x1080:fps=30')
+        fc = ('[0:v]split=2[a][b];'
+              '[a]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=30:4,eq=brightness=-0.1[bg];'
+              '[b]scale=1620:1620:force_original_aspect_ratio=increase,crop=1620:1620,' + zp + '[fg];'
+              '[bg][fg]overlay=0:260,format=yuv420p[v]')
+        sh(['ffmpeg', '-y', '-loop', '1', '-framerate', '30', '-t', t, '-i', vis['path'],
+            '-filter_complex', fc, '-map', '[v]'] + ENC + [out])
+    else:  # cadangan: latar warna brand
         sh(['ffmpeg', '-y', '-f', 'lavfi', '-i', 'color=c=0x1b1f3b:s=1080x1920:r=30', '-t', t] + ENC + [out])
 
 
@@ -119,6 +99,33 @@ def ts(sec):
     h, rem = divmod(sec, 3600)
     m, s = divmod(rem, 60)
     return '%02d:%02d:%02d,%03d' % (h, m, int(s), int((s % 1) * 1000))
+
+
+def chunk_words(text, n=6):
+    """Pecah kalimat jadi potongan pendek (maks 6 kata) agar subtitle tidak menutupi layar."""
+    chunks, cur = [], []
+    for w in text.split():
+        cur.append(w)
+        if len(cur) >= n or (w[-1] in '.,!?;:' and len(cur) >= 3):
+            chunks.append(' '.join(cur))
+            cur = []
+    if cur:
+        if chunks and len(cur) < 3:
+            chunks[-1] += ' ' + ' '.join(cur)
+        else:
+            chunks.append(' '.join(cur))
+    return chunks
+
+
+def srt_cues(text, start, d):
+    chunks = chunk_words(text)
+    total = sum(len(c) for c in chunks) or 1
+    span, t, cues = d - 0.25, start, []
+    for c in chunks:
+        dur = span * len(c) / total
+        cues.append((t, t + dur - 0.02, c))
+        t += dur
+    return cues
 
 
 def mux(workdir):
@@ -137,25 +144,25 @@ def mux(workdir):
     return workdir + '/final.mp4'
 
 
-def render(scenes, visual_plan, workdir):
+def render(scenes, visual_plan, workdir, seed=0):
     plan = {v['n']: v for v in visual_plan}
-    segs, wavs, srt, used, t = [], [], [], [], 0.0
+    segs, wavs, cues, used, t = [], [], [], [], 0.0
     for i, sc in enumerate(scenes):
         text = clean(sc['text'])
         mp3, wav, seg = workdir + '/a%d.mp3' % i, workdir + '/a%d.wav' % i, workdir + '/v%d.mp4' % i
         speak(text, mp3)
         sh(['ffmpeg', '-y', '-i', mp3, '-af', 'apad=pad_dur=0.25', '-ar', '44100', '-ac', '2', wav])
         d = duration(wav)
-        vis = fetch_visual(plan.get(sc['n'], {}), workdir + '/m%d' % i)
+        vis = fetch_visual(plan.get(sc['n'], {}), workdir + '/m%d' % i, seed)
         if vis:
             used.append(vis)
         make_segment(vis, d, seg)
-        srt.append('%d\n%s --> %s\n%s\n' % (i + 1, ts(t), ts(t + d - 0.1), text))
+        cues += srt_cues(text, t, d)
         t += d
         segs.append(seg)
         wavs.append(wav)
     concat(segs, workdir + '/video.mp4')
     concat(wavs, workdir + '/voice.wav')
     with open(workdir + '/subs.srt', 'w', encoding='utf-8') as f:
-        f.write('\n'.join(srt))
+        f.write('\n'.join('%d\n%s --> %s\n%s\n' % (i + 1, ts(a), ts(b), c) for i, (a, b, c) in enumerate(cues)))
     return mux(workdir), used
