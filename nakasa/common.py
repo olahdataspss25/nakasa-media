@@ -64,7 +64,7 @@ def llm(agent, payload, temperature=0.6, retries=4):
     for i in range(retries):
         r = requests.post(url, headers={'x-goog-api-key': GEMINI_KEY}, json=body, timeout=180)
         if r.status_code in (429, 500, 503):
-            time.sleep(30 * (i + 1))  # tunggu kuota gratis pulih
+            time.sleep(65)  # tunggu kuota gratis pulih
             continue
         r.raise_for_status()
         txt = r.json()['candidates'][0]['content']['parts'][0]['text']
