@@ -1,0 +1,53 @@
+import os, datetime as dt
+import requests
+from .common import SB, llm, tg_send
+from .publish import yt_client, G
+
+
+def collect_metrics():
+    since = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=14)).isoformat()
+    pubs = SB.table('publications').select('*').eq('status', 'published').gte('published_at', since).execute().data
+    yt = {p['platform_post_id']: p for p in pubs if p['platform'] == 'youtube'}
+    if yt and os.getenv('YT_REFRESH_TOKEN'):
+        res = yt_client().videos().list(part='statistics', id=','.join(list(yt)[:50])).execute()
+        for v in res.get('items', []):
+            s = v['statistics']
+            SB.table('metrics').insert({'publication_id': yt[v['id']]['id'], 'views': int(s.get('viewCount', 0)),
+                                        'likes': int(s.get('likeCount', 0)),
+                                        'comments': int(s.get('commentCount', 0))}).execute()
+    tok = os.getenv('IG_ACCESS_TOKEN')
+    for p in pubs:
+        if p['platform'] == 'instagram' and tok:
+            r = requests.get(G + '/' + p['platform_post_id'], timeout=30,
+                             params={'fields': 'like_count,comments_count', 'access_token': tok}).json()
+            SB.table('metrics').insert({'publication_id': p['id'], 'likes': r.get('like_count'),
+                                        'comments': r.get('comments_count')}).execute()
+
+
+def weekly_insight():
+    rows = (SB.table('metrics').select('views,likes,comments,publications(platform,title,content_items(pillar))')
+            .order('captured_at', desc=True).limit(200).execute().data)
+    if len(rows) < 5:
+        return
+    out = llm('analytics', {'metrics': rows}, 0.3)
+    for i in out.get('insights', []):
+        SB.table('insights').insert({'period': 'mingguan', 'finding': i.get('finding'),
+                                     'confidence': i.get('confidence'),
+                                     'recommendation': '; '.join(out.get('recommendations', []))[:900]}).execute()
+    tg_send('INSIGHT MINGGUAN\n' + '\n'.join('- ' + str(r) for r in out.get('recommendations', [])))
+
+
+def daily_report():
+    counts = {}
+    for r in SB.table('content_items').select('status').execute().data:
+        counts[r['status']] = counts.get(r['status'], 0) + 1
+    pending = SB.table('approvals').select('id').eq('status', 'pending').execute().data
+    tg_send('LAPORAN NAKASA MEDIA\n' + '\n'.join(k + ': ' + str(v) for k, v in sorted(counts.items())) +
+            '\nMenunggu persetujuan: ' + str(len(pending)))
+
+
+def run_daily():
+    collect_metrics()
+    daily_report()
+    if dt.date.today().weekday() == 0:  # Senin
+        weekly_insight()

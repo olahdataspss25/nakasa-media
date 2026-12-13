@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang='id'>
+<head>
+<meta charset='utf-8'>
+<meta name='viewport' content='width=device-width,initial-scale=1'>
+<title>Nakasa Media - Dashboard CEO</title>
+<style>
+  body{font-family:system-ui,sans-serif;max-width:860px;margin:0 auto;padding:16px;background:#0f1226;color:#eef0ff}
+  h1{font-size:20px} h2{font-size:16px;margin-top:28px;color:#9fa8ff} a{color:#9fa8ff}
+  .card{background:#1a1f3d;border-radius:10px;padding:12px;margin:10px 0}
+  button{background:#4f5bd5;color:#fff;border:0;border-radius:8px;padding:8px 12px;margin:4px 4px 0 0;cursor:pointer}
+  button.no{background:#b4415a} button.alt{background:#8a6d1f}
+  input{padding:8px;border-radius:8px;border:1px solid #394075;background:#12163a;color:#fff;margin-right:6px}
+  pre{white-space:pre-wrap;font-size:13px} video{width:100%;max-width:360px;border-radius:8px}
+  table{width:100%;border-collapse:collapse;font-size:13px} td,th{padding:6px;border-bottom:1px solid #2a3060;text-align:left}
+  .chip{display:inline-block;background:#2a3060;border-radius:99px;padding:4px 10px;margin:3px;font-size:13px}
+</style>
+</head>
+<body>
+<h1>Nakasa Media · Dashboard CEO</h1>
+<div id='box'>
+  <input id='email' placeholder='email'><input id='pass' type='password' placeholder='password'>
+  <button onclick='doLogin()'>Masuk</button>
+</div>
+<div id='app' hidden>
+  <button class='alt' onclick='doLogout()'>Keluar</button>
+  <h2>Antrean persetujuan</h2><div id='queue'></div>
+  <h2>Pipeline</h2><div id='pipeline'></div>
+  <h2>Tayang terbaru</h2><table id='pubs'></table>
+</div>
+<script src='https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2'></script>
+<script>
+const sb = supabase.createClient('https://PROJECT.supabase.co', 'KUNCI_ANON');
+const $ = id => document.getElementById(id);
+function el(tag, text, cls) {
+  const e = document.createElement(tag);
+  if (text) e.textContent = text;   // textContent: aman dari injeksi HTML
+  if (cls) e.className = cls;
+  return e;
+}
+async function doLogin() {
+  const { error } = await sb.auth.signInWithPassword({ email: $('email').value, password: $('pass').value });
+  if (error) return alert(error.message);
+  start();
+}
+async function doLogout() { await sb.auth.signOut(); location.reload(); }
+async function start() {
+  const { data } = await sb.auth.getSession();
+  if (!data.session) return;
+  $('box').hidden = true; $('app').hidden = false;
+  loadQueue(); loadPipeline(); loadPubs();
+}
+async function loadQueue() {
+  const { data } = await sb.from('approvals').select('id,gate,content_id,content_items(title,pillar)')
+    .eq('status', 'pending').order('requested_at');
+  const q = $('queue'); q.replaceChildren();
+  if (!data.length) q.textContent = 'Tidak ada yang menunggu.';
+  for (const a of data) {
+    const card = el('div', null, 'card');
+    card.append(el('b', 'Gerbang ' + a.gate + ' · ' + a.content_items.title), el('small', '  (' + a.content_items.pillar + ')'));
+    const detail = el('div');
+    const view = el('button', 'Lihat', 'alt'); view.onclick = () => showDetail(a, detail);
+    const ok = el('button', 'Setuju'); ok.onclick = () => decide(a.id, 'approved');
+    const rv = el('button', 'Revisi', 'alt'); rv.onclick = () => decide(a.id, 'revise');
+    const no = el('button', 'Tolak', 'no'); no.onclick = () => decide(a.id, 'rejected');
+    card.append(detail, view, ok, rv, no);
+    q.append(card);
+  }
+}
+async function showDetail(a, box) {
+  box.replaceChildren();
+  if (a.gate === 3) {
+    const { data } = await sb.from('assets').select('url').eq('content_id', a.content_id)
+      .eq('kind', 'render').order('created_at', { ascending: false }).limit(1);
+    if (data[0]) { const v = el('video'); v.src = data[0].url; v.controls = true; box.append(v); }
+  } else {
+    const { data } = await sb.from('scripts').select('script,accuracy_score').eq('content_id', a.content_id)
+      .order('version', { ascending: false }).limit(1);
+    if (data[0]) box.append(el('pre', 'Skor akurasi: ' + data[0].accuracy_score + '\n\n' + data[0].script));
+  }
+}
+async function decide(id, status) {
+  const note = status === 'revise' ? prompt('Catatan revisi untuk agent:') : null;
+  const { error } = await sb.from('approvals').update({ status, ceo_note: note }).eq('id', id);
+  if (error) alert(error.message);
+  loadQueue(); loadPipeline();
+}
+async function loadPipeline() {
+  const { data } = await sb.from('content_items').select('status');
+  const counts = {};
+  data.forEach(r => counts[r.status] = (counts[r.status] || 0) + 1);
+  const p = $('pipeline'); p.replaceChildren();
+  Object.entries(counts).forEach(([k, v]) => p.append(el('span', k + ': ' + v, 'chip')));
+}
+async function loadPubs() {
+  const { data } = await sb.from('publications')
+    .select('platform,title,post_url,published_at,metrics(views,likes,captured_at)')
+    .eq('status', 'published').order('published_at', { ascending: false }).limit(15);
+  const t = $('pubs'); t.replaceChildren();
+  const head = el('tr'); ['Platform', 'Judul', 'Views', 'Likes'].forEach(h => head.append(el('th', h))); t.append(head);
+  for (const p of data) {
+    const m = (p.metrics || []).sort((a, b) => b.captured_at.localeCompare(a.captured_at))[0] || {};
+    const title = el('td'); const link = el('a', p.title || '-'); if (p.post_url) link.href = p.post_url; title.append(link);
+    const tr = el('tr'); tr.append(el('td', p.platform), title, el('td', String(m.views ?? '-')), el('td', String(m.likes ?? '-')));
+    t.append(tr);
+  }
+}
+start();
+</script>
+</body>
+</html>
