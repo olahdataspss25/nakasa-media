@@ -118,7 +118,13 @@ def poll_telegram():
         cq = u.get('callback_query')
         if not cq or str(cq['from']['id']) != str(TG_CHAT):
             continue
-        ap_id, d = cq['data'].split(':')
+        data = cq['data']
+        if data.startswith('del:'):  # tombol Hapus pada video mode otomatis
+            SB.table('content_items').update({'status': 'REJECTED'}).eq('id', data[4:]).execute()
+            tg('answerCallbackQuery', callback_query_id=cq['id'], text='Dihapus')
+            tg('deleteMessage', chat_id=TG_CHAT, message_id=cq['message']['message_id'])
+            continue
+        ap_id, d = data.split(':')
         decision = {'a': 'approved', 'v': 'revise', 'r': 'rejected'}[d]
         SB.table('approvals').update({'status': decision}).eq('id', ap_id).eq('status', 'pending').execute()
         tg('answerCallbackQuery', callback_query_id=cq['id'], text='Tercatat: ' + decision)

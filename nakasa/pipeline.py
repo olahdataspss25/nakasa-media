@@ -1,11 +1,19 @@
 import os, time, shutil, tempfile, datetime as dt
 from .common import (SB, llm, log, setting, set_status, bump_fail, request_approval,
-                     poll_telegram, tg_send)
+                     poll_telegram, tg_send, tg_video)
 from .sources import gather_sources, fetch_news
 from . import media
 from .publish import step_publish
 
-PILLARS = ('tech', 'history', 'crossover')
+PILLARS = ('tech', 'history', 'crossover', 'mystery', 'money', 'world')
+MODE = {'tech': 'teknologi', 'history': 'sejarah', 'crossover': 'teknologi dalam sejarah',
+        'mystery': 'misteri dan fakta mengejutkan', 'money': 'uang dan kehidupan',
+        'world': 'fenomena dunia'}
+
+
+def auto_mode():
+    # mode otomatis: tanpa Gerbang 1 dan 2; video langsung dikirim ke Telegram dengan tombol Hapus
+    return str(setting('auto_mode', True)).lower() != 'false'
 
 
 def ideation():  # WF-01, dijalankan mingguan
@@ -24,16 +32,25 @@ def ideation():  # WF-01, dijalankan mingguan
     saved = {s['id']: s for s in SB.table('ideas').insert(rows).execute().data}
     brief = [{'idea_id': k, 'title': v['title'], 'pillar': v['pillar'], 'angle': v['angle']} for k, v in saved.items()]
     plan = llm('head_of_content', {'ideas': brief, 'avoid_titles': recent, 'ratio': setting('pillar_ratio')})
+    auto, queued = auto_mode(), 0
     for it in plan['items']:
         idea = saved.get(it.get('idea_id'))
         if not idea:
             continue
         risk = it.get('risk') if it.get('risk') in ('low', 'med', 'high') else 'med'
+        skip_gate = auto and risk != 'high'  # topik berisiko tinggi tetap minta persetujuan
         c = SB.table('content_items').insert({
-            'idea_id': idea['id'], 'title': idea['title'], 'pillar': idea['pillar'], 'status': 'IDEA', 'risk': risk,
+            'idea_id': idea['id'], 'title': idea['title'], 'pillar': idea['pillar'],
+            'status': 'SELECTED' if skip_gate else 'IDEA', 'risk': risk,
             'meta': {'series': it.get('series'), 'angle': it.get('angle'), 'slot': it.get('publish_slot')}}).execute().data[0]
-        request_approval(c['id'], 1, '[' + idea['pillar'] + '] ' + idea['title'] +
-                         '\nSudut: ' + str(it.get('angle')) + '\nRisiko: ' + risk)  # Gerbang 1
+        if skip_gate:
+            queued += 1
+        else:
+            request_approval(c['id'], 1, '[' + idea['pillar'] + '] ' + idea['title'] +
+                             '\nSudut: ' + str(it.get('angle')) + '\nRisiko: ' + risk)  # Gerbang 1
+    if auto:
+        tg_send('Minggu ini ' + str(queued) + ' topik masuk antrean produksi otomatis. '
+                'Videonya akan dikirim satu per satu ke sini.')
 
 
 def step_research_script(limit=3):  # WF-02
@@ -42,9 +59,14 @@ def step_research_script(limit=3):  # WF-02
         cid, meta = c['id'], (c.get('meta') or {})
         try:
             if c['status'] == 'SELECTED':
+                try:  # kata kunci pendek supaya Wikipedia menemukan halaman yang tepat
+                    queries = llm('search_query', {'title': c['title'], 'angle': meta.get('angle'),
+                                                   'pillar': c['pillar']}, 0.2)
+                except Exception:
+                    queries = None
                 fs = llm('research', {'topic': c['title'], 'angle': meta.get('angle'),
-                                      'mode': 'sejarah' if c['pillar'] == 'history' else 'tech',
-                                      'source_texts': gather_sources(c['title'], c['pillar'])}, 0.2)
+                                      'mode': MODE.get(c['pillar'], 'umum'),
+                                      'source_texts': gather_sources(c['title'], c['pillar'], queries)}, 0.2)
                 SB.table('fact_sheets').insert({'content_id': cid, 'claims': fs['claims'],
                                                 'sensitivity': fs.get('sensitivity')}).execute()
                 set_status(cid, 'RESEARCHED')
@@ -70,13 +92,18 @@ def step_research_script(limit=3):  # WF-02
                     break
                 note = 'Perbaiki isu fact-check berikut: ' + str(fc.get('issues'))
             if fc['verdict'] != 'PASS':
-                set_status(cid, 'FAILED')
-                tg_send('Naskah gagal fact-check 3x: ' + c['title'] + '\nPerlu keputusan CEO.')
+                reason = str(fc.get('issues'))[:600]
+                set_status(cid, 'FAILED', meta={**meta, 'fail_reason': reason, 'fc_score': fc.get('accuracy_score')})
+                tg_send('Naskah gagal fact-check 3x: ' + c['title'] + '\nSkor terakhir: ' +
+                        str(fc.get('accuracy_score')) + '\nAlasan: ' + reason[:500])
                 continue
             risk = 'high' if fc.get('sensitivity') == 'high' else c['risk']
             set_status(cid, 'FACT_PASSED', humor_allowed=bool(fc.get('humor_allowed', True)), risk=risk)
-            request_approval(cid, 2, c['title'] + '\nSkor akurasi: ' + str(fc.get('accuracy_score')) +
-                             ' | Sensitivitas: ' + str(fc.get('sensitivity')) + '\n\n' + sc['script'][:3000])  # Gerbang 2
+            if auto_mode() and risk != 'high':
+                set_status(cid, 'APPROVED_SCRIPT')  # lewati Gerbang 2
+            else:
+                request_approval(cid, 2, c['title'] + '\nSkor akurasi: ' + str(fc.get('accuracy_score')) +
+                                 ' | Sensitivitas: ' + str(fc.get('sensitivity')) + '\n\n' + sc['script'][:3000])  # Gerbang 2
         except Exception as e:
             bump_fail(c, 'research_fail', e)
 
@@ -96,6 +123,17 @@ def step_produce(limit=1):  # WF-04 + WF-05 (QA)
             if not 20 <= dur <= 60 or mb > 45:  # QA otomatis
                 set_status(cid, 'FAILED')
                 tg_send('QA gagal: ' + title + ' | durasi ' + str(round(dur)) + ' dtk, ' + str(round(mb)) + ' MB')
+                continue
+            if auto_mode() and c['risk'] != 'high':
+                # MODE OTOMATIS: kirim video langsung ke Telegram, hanya ada tombol Hapus.
+                # Unduh videonya bila menarik. Tidak ada yang disimpan di Supabase (hemat ruang).
+                tags = ' '.join('#' + h.lstrip('#') for h in hc['hashtags']['tiktok'])
+                cap = (hc['titles'][0] + '\n[' + c['pillar'] + '] ' + str(round(dur)) + ' dtk\n\n' +
+                       hc['captions']['tiktok'] + '\n' + tags)
+                res = tg_video(out, cap, [[{'text': '🗑 Hapus', 'callback_data': 'del:' + cid}]])
+                if not res.get('ok'):
+                    raise RuntimeError('Telegram menolak video: ' + str(res)[:200])
+                set_status(cid, 'QA_PASSED')
                 continue
             path = cid + '/' + str(int(time.time())) + '.mp4'
             with open(out, 'rb') as f:
