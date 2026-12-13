@@ -52,10 +52,10 @@ def cartoon_image(prompt, dest, seed):
         return None
     url = ('https://api.cloudflare.com/client/v4/accounts/' + CF_ACCOUNT +
            '/ai/run/@cf/black-forest-labs/flux-1-schnell')
-    for attempt in range(3):
+    payload = {'prompt': (STYLE + prompt)[:1900], 'steps': 5}  # model ini tidak menerima 'seed'
+    for attempt in range(4):
         try:
-            r = requests.post(url, headers={'Authorization': 'Bearer ' + CF_TOKEN}, timeout=120,
-                              json={'prompt': (STYLE + prompt)[:1900], 'steps': 5, 'seed': seed})
+            r = requests.post(url, headers={'Authorization': 'Bearer ' + CF_TOKEN}, timeout=120, json=payload)
             img = None
             if r.status_code == 200:
                 img = (r.json().get('result') or {}).get('image')
@@ -65,6 +65,11 @@ def cartoon_image(prompt, dest, seed):
                 return {'kind': 'image', 'path': dest, 'source': 'Cloudflare Workers AI (FLUX.1 schnell)',
                         'license': 'AI-generated'}
             LAST_IMAGE_ERROR = 'Cloudflare HTTP ' + str(r.status_code) + ': ' + r.text[:250]
+            # bila Cloudflare menolak sebuah parameter, buang parameter itu lalu coba lagi
+            m = re.search(r"properties '/(\w+)'", r.text)
+            if r.status_code == 400 and m and m.group(1) in payload and m.group(1) != 'prompt':
+                payload.pop(m.group(1))
+                continue
         except Exception as e:
             LAST_IMAGE_ERROR = 'Cloudflare error: ' + str(e)[:250]
         print('gambar gagal (percobaan %d): %s' % (attempt + 1, LAST_IMAGE_ERROR))
