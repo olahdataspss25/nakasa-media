@@ -1,4 +1,4 @@
-import os, json, re, time, datetime as dt
+import os, json, re, time, copy, datetime as dt
 import requests
 from supabase import create_client
 
@@ -7,6 +7,7 @@ TG_TOKEN = os.environ['TELEGRAM_BOT_TOKEN']
 TG_CHAT = os.environ['TELEGRAM_CHAT_ID']
 GEMINI_KEY = os.environ['GEMINI_API_KEY']
 GEMINI_MODEL = os.getenv('GEMINI_MODEL') or 'gemini-2.5-flash'
+GEMINI_FALLBACK = os.getenv('GEMINI_FALLBACK_MODEL') or ''
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 UA = {'User-Agent': 'NakasaMediaBot/1.0 (kontak: email-anda@example.com)'}
 
@@ -54,27 +55,63 @@ def load_prompt(agent):
     return read('global.md') + '\n\n' + read(agent + '.md')
 
 
-def llm(agent, payload, temperature=0.6, retries=4):
-    url = 'https://generativelanguage.googleapis.com/v1beta/models/' + GEMINI_MODEL + ':generateContent'
-    body = {
-        'system_instruction': {'parts': [{'text': load_prompt(agent)}]},
-        'contents': [{'role': 'user', 'parts': [{'text': json.dumps(payload, ensure_ascii=False)}]}],
-        'generationConfig': {'responseMimeType': 'application/json', 'temperature': temperature},
-    }
+class QuotaExceeded(Exception):
+    """Kuota gratis Gemini habis (per menit atau per hari). Bukan kesalahan topik."""
+
+
+def _gemini_call(model, body, retries, agent):
+    url = 'https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent'
+    body = copy.deepcopy(body)
+    last = ''
     for i in range(retries):
         r = requests.post(url, headers={'x-goog-api-key': GEMINI_KEY}, json=body, timeout=180)
-        if r.status_code in (429, 500, 503):
-            time.sleep(65)  # tunggu kuota gratis pulih
+        if r.status_code == 429:
+            last = '429 ' + r.text[:300]
+            if 'perday' in r.text.lower().replace(' ', '').replace('_', ''):
+                raise QuotaExceeded('kuota harian ' + model + ' habis')
+            m = re.search(r'"retryDelay":\s*"(\d+)', r.text)
+            time.sleep(min(int(m.group(1)) + 3 if m else 65, 90))  # tunggu sesuai saran Google
             continue
-        r.raise_for_status()
-        txt = r.json()['candidates'][0]['content']['parts'][0]['text']
+        if r.status_code in (500, 503):
+            last = str(r.status_code) + ' ' + r.text[:300]
+            time.sleep(20 * (i + 1))
+            continue
+        if r.status_code != 200:
+            raise RuntimeError('Gemini ' + agent + ' HTTP ' + str(r.status_code) + ': ' + r.text[:300])
+        try:
+            txt = r.json()['candidates'][0]['content']['parts'][0]['text']
+        except Exception:
+            last = 'respons kosong: ' + r.text[:300]
+            continue
         txt = re.sub(r'^```(?:json)?|```$', '', txt.strip(), flags=re.M).strip()
         try:
             return json.loads(txt)
         except json.JSONDecodeError:
+            last = 'bukan JSON valid: ' + txt[:150]
             body['contents'] += [{'role': 'model', 'parts': [{'text': txt}]},
                                  {'role': 'user', 'parts': [{'text': 'Output bukan JSON valid. Kirim ulang HANYA JSON valid.'}]}]
-    raise RuntimeError('LLM gagal untuk agent ' + agent)
+    if last.startswith('429'):
+        raise QuotaExceeded('kuota per menit habis (' + model + ')')
+    raise RuntimeError('LLM gagal untuk agent ' + agent + ' | ' + last)
+
+
+def llm(agent, payload, temperature=0.6, retries=4):
+    body = {
+        'system_instruction': {'parts': [{'text': load_prompt(agent)}]},
+        'contents': [{'role': 'user', 'parts': [{'text': json.dumps(payload, ensure_ascii=False)}]}],
+        'generationConfig': {'responseMimeType': 'application/json', 'temperature': temperature,
+                             'maxOutputTokens': 8192},
+    }
+    models = [GEMINI_MODEL]
+    if GEMINI_FALLBACK and GEMINI_FALLBACK != GEMINI_MODEL:
+        models.append(GEMINI_FALLBACK)  # model cadangan dengan kuota terpisah (opsional)
+    for k, model in enumerate(models):
+        try:
+            return _gemini_call(model, body, retries, agent)
+        except QuotaExceeded:
+            if k == len(models) - 1:
+                raise
+            print('kuota ' + model + ' habis, pindah ke ' + models[k + 1])
 
 
 # ---------- Telegram ----------

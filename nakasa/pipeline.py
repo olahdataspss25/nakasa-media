@@ -1,6 +1,6 @@
 import os, time, shutil, tempfile, datetime as dt
-from .common import (SB, llm, log, setting, set_status, bump_fail, request_approval,
-                     poll_telegram, tg_send, tg_video)
+from .common import (SB, llm, log, setting, set_setting, set_status, bump_fail, request_approval,
+                     poll_telegram, tg_send, tg_video, QuotaExceeded)
 from .sources import gather_sources, fetch_news
 from . import media
 from .publish import step_publish
@@ -53,7 +53,7 @@ def ideation():  # WF-01, dijalankan mingguan
                 'Videonya akan dikirim satu per satu ke sini.')
 
 
-def step_research_script(limit=3):  # WF-02
+def step_research_script(limit=1):  # WF-02
     items = SB.table('content_items').select('*').in_('status', ['SELECTED', 'RESEARCHED', 'REVISE']).limit(limit).execute().data
     for c in items:
         cid, meta = c['id'], (c.get('meta') or {})
@@ -104,6 +104,8 @@ def step_research_script(limit=3):  # WF-02
             else:
                 request_approval(cid, 2, c['title'] + '\nSkor akurasi: ' + str(fc.get('accuracy_score')) +
                                  ' | Sensitivitas: ' + str(fc.get('sensitivity')) + '\n\n' + sc['script'][:3000])  # Gerbang 2
+        except QuotaExceeded:
+            raise  # kuota habis: hentikan tick, jangan hitung sebagai kegagalan topik
         except Exception as e:
             bump_fail(c, 'research_fail', e)
 
@@ -152,10 +154,22 @@ def step_produce(limit=1):  # WF-04 + WF-05 (QA)
                     'idempotency_key': cid + ':' + plat, 'status': 'pending'}, on_conflict='idempotency_key').execute()
             set_status(cid, 'QA_PASSED')
             request_approval(cid, 3, title + '\nDurasi ' + str(round(dur)) + ' dtk\n\n' + hc['captions']['youtube'], out)  # Gerbang 3
+        except QuotaExceeded:
+            raise
         except Exception as e:
             bump_fail(c, 'produce_fail', e)
         finally:
             shutil.rmtree(work, ignore_errors=True)
+
+
+def notify_quota(e):
+    # beri tahu CEO paling banyak sekali per 12 jam
+    last = float(setting('quota_notice_ts', 0) or 0)
+    log('warn', 'quota', str(e))
+    if time.time() - last > 12 * 3600:
+        tg_send('Kuota gratis Gemini sedang habis (' + str(e)[:120] + '). Robot berhenti sementara '
+                'dan melanjutkan otomatis di tick berikutnya. Tidak ada topik yang dibuang.')
+        set_setting('quota_notice_ts', time.time())
 
 
 def tick():  # dijalankan GitHub Actions tiap 30 menit
@@ -163,6 +177,9 @@ def tick():  # dijalankan GitHub Actions tiap 30 menit
         log('info', 'tick', 'produksi dijeda')
         return
     poll_telegram()
-    step_research_script()
-    step_produce()
-    step_publish()
+    for step in (step_research_script, step_produce, step_publish):
+        try:
+            step()
+        except QuotaExceeded as e:
+            notify_quota(e)
+            break
