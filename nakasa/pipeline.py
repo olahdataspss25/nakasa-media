@@ -157,7 +157,8 @@ def step_produce(limit=1):  # WF-04 + WF-05 (QA)
         except QuotaExceeded:
             raise
         except Exception as e:
-            bump_fail(c, 'produce_fail', e)
+            # kesalahan konfigurasi (secret belum terbaca) langsung dilaporkan, tanpa mengulang 3x
+            bump_fail(c, 'produce_fail', e, limit=1 if 'belum terbaca' in str(e) else 3)
         finally:
             shutil.rmtree(work, ignore_errors=True)
 

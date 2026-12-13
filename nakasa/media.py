@@ -8,7 +8,8 @@ CF_ACCOUNT = os.getenv('CLOUDFLARE_ACCOUNT_ID', '')
 CF_TOKEN = os.getenv('CLOUDFLARE_API_TOKEN', '')
 Q = chr(39)  # tanda kutip tunggal, dipakai di dalam filter FFmpeg
 # FontSize 8 = sekitar 53 piksel pada video 1080x1920; MarginV 55 = sekitar 370 piksel dari bawah
-SUB_STYLE = ('FontName=DejaVu Sans,Bold=1,FontSize=8,Alignment=2,MarginV=55,Outline=3,Shadow=0,'
+SUB_LAST_IMAGE_ERROR = ''
+STYLE = ('FontName=DejaVu Sans,Bold=1,FontSize=8,Alignment=2,MarginV=55,Outline=3,Shadow=0,'
              'PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000')
 ENC = ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p', '-an']
 STYLE = ('flat 2D cartoon illustration, vector art style, bold clean outlines, bright cheerful colors, '
@@ -44,7 +45,10 @@ def download(url, dest):
 
 def cartoon_image(prompt, dest, seed):
     """Gambar kartun dari Cloudflare Workers AI (FLUX.1 schnell), gratis 10.000 neuron per hari."""
+    global LAST_IMAGE_ERROR
     if not (CF_ACCOUNT and CF_TOKEN):
+        LAST_IMAGE_ERROR = ('secret CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_API_TOKEN belum terbaca '
+                            '(cek Secrets GitHub dan blok env di tick.yml)')
         return None
     url = ('https://api.cloudflare.com/client/v4/accounts/' + CF_ACCOUNT +
            '/ai/run/@cf/black-forest-labs/flux-1-schnell')
@@ -52,15 +56,18 @@ def cartoon_image(prompt, dest, seed):
         try:
             r = requests.post(url, headers={'Authorization': 'Bearer ' + CF_TOKEN}, timeout=120,
                               json={'prompt': (STYLE + prompt)[:1900], 'steps': 5, 'seed': seed})
-            img = (r.json().get('result') or {}).get('image') if r.status_code == 200 else None
+            img = None
+            if r.status_code == 200:
+                img = (r.json().get('result') or {}).get('image')
             if img:
                 with open(dest, 'wb') as f:
                     f.write(base64.b64decode(img))
                 return {'kind': 'image', 'path': dest, 'source': 'Cloudflare Workers AI (FLUX.1 schnell)',
                         'license': 'AI-generated'}
-            print('gambar gagal (percobaan %d): %s' % (attempt + 1, r.text[:200]))
+            LAST_IMAGE_ERROR = 'Cloudflare HTTP ' + str(r.status_code) + ': ' + r.text[:250]
         except Exception as e:
-            print('gambar error:', e)
+            LAST_IMAGE_ERROR = 'Cloudflare error: ' + str(e)[:250]
+        print('gambar gagal (percobaan %d): %s' % (attempt + 1, LAST_IMAGE_ERROR))
         time.sleep(6 * (attempt + 1))
     return None
 
@@ -156,11 +163,15 @@ def render(scenes, visual_plan, workdir, seed=0):
         vis = fetch_visual(plan.get(sc['n'], {}), workdir + '/m%d' % i, seed)
         if vis:
             used.append(vis)
+        elif i == 0 and plan.get(sc['n'], {}).get('type') == 'cartoon':
+            raise RuntimeError('Gambar kartun gagal dibuat: ' + LAST_IMAGE_ERROR)  # jangan lanjut merender video kosong
         make_segment(vis, d, seg)
         cues += srt_cues(text, t, d)
         t += d
         segs.append(seg)
         wavs.append(wav)
+    if len(used) < max(2, len(scenes) // 2):  # terlalu banyak adegan tanpa gambar
+        raise RuntimeError('Gambar kartun gagal dibuat: hanya %d dari %d adegan (%s)' % (len(used), len(scenes), LAST_IMAGE_ERROR))
     concat(segs, workdir + '/video.mp4')
     concat(wavs, workdir + '/voice.wav')
     with open(workdir + '/subs.srt', 'w', encoding='utf-8') as f:
