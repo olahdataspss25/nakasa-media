@@ -16,6 +16,11 @@ def auto_mode():
     return str(setting('auto_mode', True)).lower() != 'false'
 
 
+def topic_gate():
+    # True = judul topik tetap diajukan ke CEO (Gerbang 1) walau mode otomatis aktif
+    return str(setting('topic_gate', True)).lower() != 'false'
+
+
 def ideation():  # WF-01, dijalankan mingguan
     since = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=60)).isoformat()
     recent = [r['title'] for r in SB.table('content_items').select('title').gte('created_at', since).execute().data]
@@ -32,13 +37,13 @@ def ideation():  # WF-01, dijalankan mingguan
     saved = {s['id']: s for s in SB.table('ideas').insert(rows).execute().data}
     brief = [{'idea_id': k, 'title': v['title'], 'pillar': v['pillar'], 'angle': v['angle']} for k, v in saved.items()]
     plan = llm('head_of_content', {'ideas': brief, 'avoid_titles': recent, 'ratio': setting('pillar_ratio')})
-    auto, queued = auto_mode(), 0
+    auto, queued, asked = auto_mode(), 0, 0
     for it in plan['items']:
         idea = saved.get(it.get('idea_id'))
         if not idea:
             continue
         risk = it.get('risk') if it.get('risk') in ('low', 'med', 'high') else 'med'
-        skip_gate = auto and risk != 'high'  # topik berisiko tinggi tetap minta persetujuan
+        skip_gate = auto and risk != 'high' and not topic_gate()  # topik berisiko tinggi selalu minta persetujuan
         c = SB.table('content_items').insert({
             'idea_id': idea['id'], 'title': idea['title'], 'pillar': idea['pillar'],
             'status': 'SELECTED' if skip_gate else 'IDEA', 'risk': risk,
@@ -46,11 +51,15 @@ def ideation():  # WF-01, dijalankan mingguan
         if skip_gate:
             queued += 1
         else:
-            request_approval(c['id'], 1, '[' + idea['pillar'] + '] ' + idea['title'] +
-                             '\nSudut: ' + str(it.get('angle')) + '\nRisiko: ' + risk)  # Gerbang 1
-    if auto:
+            request_approval(c['id'], 1, 'Judul: ' + idea['title'] + '\nPilar: ' + idea['pillar'] +
+                             '\nSudut: ' + str(it.get('angle')) + '\nRisiko: ' + risk)  # Gerbang 1 (topik)
+            asked += 1
+    if auto and queued:
         tg_send('Minggu ini ' + str(queued) + ' topik masuk antrean produksi otomatis. '
                 'Videonya akan dikirim satu per satu ke sini.')
+    if asked:
+        tg_send(str(asked) + ' topik menunggu persetujuan Anda. Tekan Setuju pada yang menarik' +
+                ('; naskah dan videonya lalu dibuat otomatis dan dikirim ke sini.' if auto else '.'))
 
 
 def step_research_script(limit=1):  # WF-02
