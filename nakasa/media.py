@@ -1,15 +1,16 @@
 import os, re, glob, base64, time, asyncio, subprocess
 import requests, edge_tts
-from .common import UA
+from .common import UA, QuotaExceeded
 
 VOICE = os.getenv('TTS_VOICE') or 'id-ID-ArdiNeural'
 RATE = os.getenv('TTS_RATE') or '+10%'
 CF_ACCOUNT = os.getenv('CLOUDFLARE_ACCOUNT_ID', '')
 CF_TOKEN = os.getenv('CLOUDFLARE_API_TOKEN', '')
+SCENES_PER_IMAGE = max(1, int(os.getenv('SCENES_PER_IMAGE') or 2))  # hemat jatah gambar: 1 gambar untuk 2 adegan
 Q = chr(39)  # tanda kutip tunggal, dipakai di dalam filter FFmpeg
 # FontSize 8 = sekitar 53 piksel pada video 1080x1920; MarginV 55 = sekitar 370 piksel dari bawah
-SUB_LAST_IMAGE_ERROR = ''
-STYLE = ('FontName=DejaVu Sans,Bold=1,FontSize=8,Alignment=2,MarginV=55,Outline=3,Shadow=0,'
+LAST_IMAGE_ERROR = ''
+SUB_STYLE = ('FontName=DejaVu Sans,Bold=1,FontSize=8,Alignment=2,MarginV=55,Outline=3,Shadow=0,'
              'PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000')
 ENC = ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p', '-an']
 STYLE = ('flat 2D cartoon illustration, vector art style, bold clean outlines, bright cheerful colors, '
@@ -65,11 +66,15 @@ def cartoon_image(prompt, dest, seed):
                 return {'kind': 'image', 'path': dest, 'source': 'Cloudflare Workers AI (FLUX.1 schnell)',
                         'license': 'AI-generated'}
             LAST_IMAGE_ERROR = 'Cloudflare HTTP ' + str(r.status_code) + ': ' + r.text[:250]
+            if r.status_code == 429 and ('neurons' in r.text or '4006' in r.text):
+                raise QuotaExceeded('jatah gambar harian Cloudflare habis (reset sekitar pukul 07:00 WIB)')
             # bila Cloudflare menolak sebuah parameter, buang parameter itu lalu coba lagi
             m = re.search(r"properties '/(\w+)'", r.text)
             if r.status_code == 400 and m and m.group(1) in payload and m.group(1) != 'prompt':
                 payload.pop(m.group(1))
                 continue
+        except QuotaExceeded:
+            raise
         except Exception as e:
             LAST_IMAGE_ERROR = 'Cloudflare error: ' + str(e)[:250]
         print('gambar gagal (percobaan %d): %s' % (attempt + 1, LAST_IMAGE_ERROR))
@@ -158,27 +163,33 @@ def mux(workdir):
 
 def render(scenes, visual_plan, workdir, seed=0):
     plan = {v['n']: v for v in visual_plan}
-    segs, wavs, cues, used, t = [], [], [], [], 0.0
-    for i, sc in enumerate(scenes):
+    items = []
+    for i, sc in enumerate(scenes):  # 1) suara untuk tiap adegan
         text = clean(sc['text'])
-        mp3, wav, seg = workdir + '/a%d.mp3' % i, workdir + '/a%d.wav' % i, workdir + '/v%d.mp4' % i
+        mp3, wav = workdir + '/a%d.mp3' % i, workdir + '/a%d.wav' % i
         speak(text, mp3)
         sh(['ffmpeg', '-y', '-i', mp3, '-af', 'apad=pad_dur=0.25', '-ar', '44100', '-ac', '2', wav])
-        d = duration(wav)
-        vis = fetch_visual(plan.get(sc['n'], {}), workdir + '/m%d' % i, seed)
+        items.append({'n': sc['n'], 'text': text, 'wav': wav, 'd': duration(wav)})
+    segs, cues, used, t = [], [], [], 0.0
+    n_groups = (len(items) + SCENES_PER_IMAGE - 1) // SCENES_PER_IMAGE
+    for g in range(n_groups):  # 2) satu gambar kartun untuk beberapa adegan berurutan
+        group = items[g * SCENES_PER_IMAGE:(g + 1) * SCENES_PER_IMAGE]
+        spec = plan.get(group[0]['n'], {})
+        vis = fetch_visual(spec, workdir + '/m%d' % g, seed)
         if vis:
             used.append(vis)
-        elif i == 0 and plan.get(sc['n'], {}).get('type') == 'cartoon':
-            raise RuntimeError('Gambar kartun gagal dibuat: ' + LAST_IMAGE_ERROR)  # jangan lanjut merender video kosong
-        make_segment(vis, d, seg)
-        cues += srt_cues(text, t, d)
-        t += d
+        elif g == 0 and spec.get('type') == 'cartoon':
+            raise RuntimeError('Gambar kartun gagal dibuat: ' + LAST_IMAGE_ERROR)  # jangan render video kosong
+        seg = workdir + '/v%d.mp4' % g
+        make_segment(vis, sum(x['d'] for x in group), seg)
         segs.append(seg)
-        wavs.append(wav)
-    if len(used) < max(2, len(scenes) // 2):  # terlalu banyak adegan tanpa gambar
-        raise RuntimeError('Gambar kartun gagal dibuat: hanya %d dari %d adegan (%s)' % (len(used), len(scenes), LAST_IMAGE_ERROR))
+        for x in group:
+            cues += srt_cues(x['text'], t, x['d'])
+            t += x['d']
+    if len(used) < max(1, n_groups // 2):  # terlalu banyak potongan tanpa gambar
+        raise RuntimeError('Gambar kartun gagal dibuat: hanya %d dari %d (%s)' % (len(used), n_groups, LAST_IMAGE_ERROR))
     concat(segs, workdir + '/video.mp4')
-    concat(wavs, workdir + '/voice.wav')
+    concat([x['wav'] for x in items], workdir + '/voice.wav')
     with open(workdir + '/subs.srt', 'w', encoding='utf-8') as f:
         f.write('\n'.join('%d\n%s --> %s\n%s\n' % (i + 1, ts(a), ts(b), c) for i, (a, b, c) in enumerate(cues)))
     return mux(workdir), used
