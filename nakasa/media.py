@@ -3,7 +3,7 @@ import requests, edge_tts
 from .common import UA, QuotaExceeded
 
 VOICE = os.getenv('TTS_VOICE') or 'id-ID-ArdiNeural'
-RATE = os.getenv('TTS_RATE') or '+10%'
+RATE = os.getenv('TTS_RATE') or '+15%'
 CF_ACCOUNT = os.getenv('CLOUDFLARE_ACCOUNT_ID', '')
 CF_TOKEN = os.getenv('CLOUDFLARE_API_TOKEN', '')
 SCENES_PER_IMAGE = max(1, int(os.getenv('SCENES_PER_IMAGE') or 2))  # hemat jatah gambar: 1 gambar untuk 2 adegan
@@ -89,8 +89,41 @@ def fetch_visual(scene, dest, seed=0):
     return None
 
 
-def make_segment(vis, d, out):
+FONT = next((f for f in ('/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
+                         '/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf') if os.path.exists(f)), '')
+
+
+def wrap_headline(text, width=16):
+    """Bersihkan dan bagi kata kunci menjadi maksimal 2 baris pendek."""
+    text = re.sub(r'[^\w\s\-.,/&+$]', '', text or '').strip().upper()
+    lines, cur = [], ''
+    for w in text.split():
+        if cur and len(cur) + 1 + len(w) > width:
+            lines.append(cur)
+            cur = w
+        else:
+            cur = (cur + ' ' + w).strip()
+    if cur:
+        lines.append(cur)
+    return '\n'.join(lines[:2])
+
+
+def headline_filter(txtfile):
+    font = ('fontfile=' + FONT + ':') if FONT else ''
+    return ('drawtext=' + font + 'textfile=' + txtfile + ':fontsize=64:fontcolor=white:'
+            'box=1:boxcolor=black@0.55:boxborderw=24:line_spacing=10:x=(w-text_w)/2:y=100')
+
+
+def make_segment(vis, d, out, headline=''):
     t = '%.2f' % d
+    wd = os.path.dirname(out)
+    hl = wrap_headline(headline)
+    hfilter = ''
+    if hl:  # teks ditulis ke file agar aman dari karakter khusus
+        name = os.path.basename(out) + '.txt'
+        with open(os.path.join(wd, name), 'w', encoding='utf-8') as f:
+            f.write(hl)
+        hfilter = headline_filter(name)
     if vis and vis['kind'] == 'image':
         # gambar kartun persegi di tengah atas, latar = gambar yang sama diburamkan, zoom pelan
         zp = ('zoompan=z=' + Q + 'min(1+0.0007*on,1.14)' + Q + ':x=' + Q + 'iw/2-(iw/zoom/2)' + Q +
@@ -98,11 +131,12 @@ def make_segment(vis, d, out):
         fc = ('[0:v]split=2[a][b];'
               '[a]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=30:4,eq=brightness=-0.1[bg];'
               '[b]scale=1620:1620:force_original_aspect_ratio=increase,crop=1620:1620,' + zp + '[fg];'
-              '[bg][fg]overlay=0:260,format=yuv420p[v]')
+              '[bg][fg]overlay=0:260' + (',' + hfilter if hfilter else '') + ',format=yuv420p[v]')
         sh(['ffmpeg', '-y', '-loop', '1', '-framerate', '30', '-t', t, '-i', vis['path'],
-            '-filter_complex', fc, '-map', '[v]'] + ENC + [out])
+            '-filter_complex', fc, '-map', '[v]'] + ENC + [out], cwd=wd)
     else:  # cadangan: latar warna brand
-        sh(['ffmpeg', '-y', '-f', 'lavfi', '-i', 'color=c=0x1b1f3b:s=1080x1920:r=30', '-t', t] + ENC + [out])
+        vf = ['-vf', hfilter] if hfilter else []
+        sh(['ffmpeg', '-y', '-f', 'lavfi', '-i', 'color=c=0x1b1f3b:s=1080x1920:r=30', '-t', t] + vf + ENC + [out], cwd=wd)
 
 
 def concat(files, out):
@@ -181,7 +215,7 @@ def render(scenes, visual_plan, workdir, seed=0):
         elif g == 0 and spec.get('type') == 'cartoon':
             raise RuntimeError('Gambar kartun gagal dibuat: ' + LAST_IMAGE_ERROR)  # jangan render video kosong
         seg = workdir + '/v%d.mp4' % g
-        make_segment(vis, sum(x['d'] for x in group), seg)
+        make_segment(vis, sum(x['d'] for x in group), seg, spec.get('on_screen_text', ''))
         segs.append(seg)
         for x in group:
             cues += srt_cues(x['text'], t, x['d'])
