@@ -6,7 +6,7 @@ VOICE = os.getenv('TTS_VOICE') or 'id-ID-ArdiNeural'
 RATE = os.getenv('TTS_RATE') or '+25%'
 CF_ACCOUNT = os.getenv('CLOUDFLARE_ACCOUNT_ID', '')
 CF_TOKEN = os.getenv('CLOUDFLARE_API_TOKEN', '')
-SCENES_PER_IMAGE = max(1, int(os.getenv('SCENES_PER_IMAGE') or 2))  # hemat jatah gambar: 1 gambar untuk 2 adegan
+SCENES_PER_IMAGE = max(1, int(os.getenv('SCENES_PER_IMAGE') or 5))  # hemat jatah gambar: 1 gambar untuk 2 adegan
 Q = chr(39)  # tanda kutip tunggal, dipakai di dalam filter FFmpeg
 # FontSize 8 = sekitar 53 piksel pada video 1080x1920; MarginV 55 = sekitar 370 piksel dari bawah
 LAST_IMAGE_ERROR = ''
