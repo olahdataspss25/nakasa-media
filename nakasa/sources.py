@@ -1,4 +1,4 @@
-import urllib.parse
+import urllib.parse, datetime as dt
 import requests, feedparser
 from .common import UA
 
@@ -43,8 +43,38 @@ def gather_sources(topic, pillar, queries=None):
     return out[:6]
 
 
-def fetch_news(per_query=8):
-    queries = ['teknologi Indonesia', 'kecerdasan buatan', 'gadget terbaru', 'sejarah Indonesia', 'startup Indonesia']
+def page_exists(title):
+    """True bila ada halaman Wikipedia (Indonesia atau Inggris) dengan judul itu, termasuk pengalihan."""
+    for lang in ('id', 'en'):
+        try:
+            r = requests.get('https://' + lang + '.wikipedia.org/w/api.php', headers=UA, timeout=20, params={
+                'action': 'query', 'titles': title, 'redirects': 1, 'format': 'json'}).json()
+            pages = r.get('query', {}).get('pages', {})
+            if pages and all(k != '-1' for k in pages):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def fetch_wiki_feed():
+    """Inspirasi dari Wikipedia: peristiwa 'pada hari ini' dan artikel paling banyak dibaca (bila tersedia)."""
+    d, out = dt.date.today(), {}
+    for lang in ('id', 'en'):
+        try:
+            j = requests.get('https://%s.wikipedia.org/api/rest_v1/feed/featured/%d/%02d/%02d' % (lang, d.year, d.month, d.day),
+                             headers=UA, timeout=30).json()
+            events = [e['text'] for e in (j.get('onthisday') or [])[:12] if e.get('text')]
+            read = [a.get('normalizedtitle') or a['title'] for a in ((j.get('mostread') or {}).get('articles') or [])[:15]]
+            out[lang] = {'pada_hari_ini': events, 'paling_banyak_dibaca': read}
+        except Exception:
+            pass
+    return out
+
+
+def fetch_news(per_query=6):
+    queries = ['fakta unik dunia', 'rekayasa teknik unik', 'arsitektur unik', 'fenomena alam langka',
+               'sejarah Indonesia', 'teknologi Indonesia', 'ekonomi sehari-hari']
     items = []
     for q in queries:
         feed = feedparser.parse('https://news.google.com/rss/search?q=' + urllib.parse.quote(q) + '&hl=id&gl=ID&ceid=ID:id')

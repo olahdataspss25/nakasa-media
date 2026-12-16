@@ -1,7 +1,7 @@
 import os, time, shutil, tempfile, datetime as dt
 from .common import (SB, llm, log, setting, set_setting, set_status, bump_fail, request_approval,
                      poll_telegram, tg_send, tg_video, QuotaExceeded)
-from .sources import gather_sources, fetch_news
+from .sources import gather_sources, fetch_news, fetch_wiki_feed, page_exists
 from . import media
 from .publish import step_publish
 
@@ -21,11 +21,20 @@ def topic_gate():
     return str(setting('topic_gate', True)).lower() != 'false'
 
 
+def researchable(ideas, minimum=12):
+    """Utamakan ide yang halaman Wikipedia-nya ada, supaya riset dan pemeriksaan fakta punya bahan."""
+    ok = [i for i in ideas if (i.get('wiki_title') or '').strip() and page_exists(i['wiki_title'].strip())]
+    rest = [i for i in ideas if i not in ok]
+    return ok + rest[:max(0, minimum - len(ok))]
+
+
 def ideation():  # WF-01, dijalankan mingguan
     since = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=60)).isoformat()
     recent = [r['title'] for r in SB.table('content_items').select('title').gte('created_at', since).execute().data]
     raw = llm('trend_scout', {'today': dt.date.today().isoformat(), 'news': fetch_news(),
-                              'avoid_titles': recent}, 0.8)['ideas']
+                              'wiki_feed': fetch_wiki_feed(), 'avoid_titles': recent}, 0.9)['ideas']
+    raw = researchable(raw)  # buang ide yang tidak punya halaman Wikipedia (sulit diriset)
+    wiki_by_title = {i.get('title'): (i.get('wiki_title') or '').strip() for i in raw}
     rows = []
     for i in raw:
         if i.get('pillar') in PILLARS:
@@ -35,7 +44,9 @@ def ideation():  # WF-01, dijalankan mingguan
                          'score_viral': sc.get('viral'), 'score_edu': sc.get('edu'),
                          'score_visual': sc.get('visual'), 'score_safety': sc.get('safety')})
     saved = {s['id']: s for s in SB.table('ideas').insert(rows).execute().data}
-    brief = [{'idea_id': k, 'title': v['title'], 'pillar': v['pillar'], 'angle': v['angle']} for k, v in saved.items()]
+    brief = [{'idea_id': k, 'title': v['title'], 'pillar': v['pillar'], 'angle': v['angle'],
+              'skor': {'viral': v['score_viral'], 'edukasi': v['score_edu'], 'visual': v['score_visual'],
+                       'aman': v['score_safety']}} for k, v in saved.items()]
     plan = llm('head_of_content', {'ideas': brief, 'avoid_titles': recent, 'ratio': setting('pillar_ratio')})
     auto, queued, asked = auto_mode(), 0, 0
     for it in plan['items']:
@@ -47,12 +58,14 @@ def ideation():  # WF-01, dijalankan mingguan
         c = SB.table('content_items').insert({
             'idea_id': idea['id'], 'title': idea['title'], 'pillar': idea['pillar'],
             'status': 'SELECTED' if skip_gate else 'IDEA', 'risk': risk,
-            'meta': {'series': it.get('series'), 'angle': it.get('angle'), 'slot': it.get('publish_slot')}}).execute().data[0]
+            'meta': {'series': it.get('series'), 'angle': it.get('angle'), 'slot': it.get('publish_slot'),
+                     'wiki': wiki_by_title.get(idea['title'])}}).execute().data[0]
         if skip_gate:
             queued += 1
         else:
             request_approval(c['id'], 1, 'Judul: ' + idea['title'] + '\nPilar: ' + idea['pillar'] +
-                             '\nSudut: ' + str(it.get('angle')) + '\nRisiko: ' + risk)  # Gerbang 1 (topik)
+                             '\nSudut: ' + str(it.get('angle')) + '\nKenapa menarik: ' + str(idea.get('why_now')) +
+                             '\nRisiko: ' + risk)  # Gerbang 1 (topik)
             asked += 1
     if auto and queued:
         tg_send('Minggu ini ' + str(queued) + ' topik masuk antrean produksi otomatis. '
@@ -73,6 +86,11 @@ def step_research_script(limit=1):  # WF-02
                                                    'pillar': c['pillar']}, 0.2)
                 except Exception:
                     queries = None
+                hint = (meta.get('wiki') or '').strip()
+                if hint:  # judul halaman Wikipedia dari tahap ideasi dicoba lebih dulu
+                    queries = queries or {'id': [], 'en': []}
+                    queries['id'] = [hint] + list(queries.get('id') or [])
+                    queries['en'] = [hint] + list(queries.get('en') or [])
                 fs = llm('research', {'topic': c['title'], 'angle': meta.get('angle'),
                                       'mode': MODE.get(c['pillar'], 'umum'),
                                       'source_texts': gather_sources(c['title'], c['pillar'], queries)}, 0.2)
