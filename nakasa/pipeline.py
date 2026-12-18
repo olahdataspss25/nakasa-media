@@ -5,6 +5,7 @@ from .sources import gather_sources, fetch_news, fetch_wiki_feed, page_exists
 from . import media
 from .publish import step_publish
 
+MIN_WORDS = 175  # naskah lebih pendek dari ini diminta diperpanjang (target video 60 detik)
 PILLARS = ('tech', 'history', 'crossover', 'mystery', 'money', 'world')
 MODE = {'tech': 'teknologi', 'history': 'sejarah', 'crossover': 'teknologi dalam sejarah',
         'mystery': 'misteri dan fakta mengejutkan', 'money': 'uang dan kehidupan',
@@ -105,6 +106,7 @@ def step_research_script(limit=1):  # WF-02
                         .order('requested_at', desc=True).limit(1).execute().data)
                 note = (last[0]['ceo_note'] if last else None) or 'CEO meminta revisi: perbaiki hook, alur, dan akurasi.'
             version = len(SB.table('scripts').select('id').eq('content_id', cid).execute().data)
+            best = None
             for _ in range(3):  # maksimal 3 percobaan naskah
                 version += 1
                 sc = llm('scriptwriter', {'topic': c['title'], 'fact_sheet': sheet,
@@ -116,14 +118,23 @@ def step_research_script(limit=1):  # WF-02
                     'accuracy_score': fc.get('accuracy_score'), 'verdict': fc['verdict'],
                     'issues': fc.get('issues')}).execute()
                 if fc['verdict'] == 'PASS':
-                    break
-                note = 'Perbaiki isu fact-check berikut: ' + str(fc.get('issues'))
-            if fc['verdict'] != 'PASS':
+                    best = (sc, fc)
+                    words = len(sc['script'].split())
+                    if words >= MIN_WORDS:
+                        break
+                    note = ('Naskah baru %d kata, terlalu pendek untuk video 60 detik. Panjangkan menjadi 190 sampai 215 kata '
+                            'dengan penjelasan yang lebih detail dan kompleks: sebab-akibat selangkah demi selangkah, '
+                            'perumpamaan sehari-hari yang ditandai sebagai perumpamaan, penjelasan istilah, dan pengecualian. '
+                            'Jangan menambah angka, nama, atau klaim baru di luar fact_sheet.' % words)
+                else:
+                    note = 'Perbaiki isu fact-check berikut: ' + str(fc.get('issues'))
+            if best is None:
                 reason = str(fc.get('issues'))[:600]
                 set_status(cid, 'FAILED', meta={**meta, 'fail_reason': reason, 'fc_score': fc.get('accuracy_score')})
                 tg_send('Naskah gagal fact-check 3x: ' + c['title'] + '\nSkor terakhir: ' +
                         str(fc.get('accuracy_score')) + '\nAlasan: ' + reason[:500])
                 continue
+            sc, fc = best
             risk = 'high' if fc.get('sensitivity') == 'high' else c['risk']
             set_status(cid, 'FACT_PASSED', humor_allowed=bool(fc.get('humor_allowed', True)), risk=risk)
             if auto_mode() and risk != 'high':

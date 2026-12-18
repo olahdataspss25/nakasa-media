@@ -3,19 +3,20 @@ import requests, edge_tts
 from .common import UA, QuotaExceeded
 
 VOICE = os.getenv('TTS_VOICE') or 'id-ID-ArdiNeural'
-RATE = os.getenv('TTS_RATE') or '+25%'
+RATE = os.getenv('TTS_RATE') or '+8%'
+PITCH = os.getenv('TTS_PITCH') or '+0Hz'  # nada suara, contoh '-8Hz' lebih berat, '+6Hz' lebih ringan
+TARGET_SEC = float(os.getenv('TARGET_SECONDS') or 60)  # durasi video yang dituju
 CF_ACCOUNT = os.getenv('CLOUDFLARE_ACCOUNT_ID', '')
 CF_TOKEN = os.getenv('CLOUDFLARE_API_TOKEN', '')
-SCENES_PER_IMAGE = max(1, int(os.getenv('SCENES_PER_IMAGE') or 5))  # hemat jatah gambar: 1 gambar untuk 2 adegan
+SCENES_PER_IMAGE = max(1, int(os.getenv('SCENES_PER_IMAGE') or 2))  # hemat jatah gambar: 1 gambar untuk 2 adegan
 Q = chr(39)  # tanda kutip tunggal, dipakai di dalam filter FFmpeg
-# FontSize 8 = sekitar 53 piksel pada video 1080x1920; MarginV 55 = sekitar 370 piksel dari bawah
 LAST_IMAGE_ERROR = ''
-SUB_STYLE = ('FontName=DejaVu Sans,Bold=1,FontSize=8,Alignment=2,MarginV=55,Outline=3,Shadow=0,'
-             'PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000')
 ENC = ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p', '-an']
-STYLE = ('flat 2D cartoon illustration, vector art style, bold clean outlines, bright cheerful colors, '
-         'simple shapes, cute friendly characters, consistent children book cartoon style, '
-         'no text, no letters, no numbers, no logos, no watermark, ')
+# Gaya visual seragam: animasi 3D diorama low-poly (bukan foto asli, bukan 2D)
+STYLE = ('stylized 3D render, low-poly diorama style, aerial cinematic view, soft natural lighting, '
+         'vibrant clean colors, simple geometric shapes, miniature world look, consistent 3D animation style, '
+         'vertical 9:16 composition, no text, no letters, no numbers, no logos, no watermark, ')
+HIGHLIGHT = '&H1AA8F9&'  # kuning-oranye (format ASS: BGR)
 
 
 def sh(cmd, cwd=None):
@@ -28,12 +29,19 @@ def duration(path):
     return float(out.decode().strip())
 
 
+def image_size(path):
+    out = subprocess.check_output(['ffprobe', '-v', 'error', '-select_streams', 'v:0',
+                                   '-show_entries', 'stream=width,height', '-of', 'csv=p=0:s=x', path])
+    w, h = out.decode().strip().split('x')
+    return int(w), int(h)
+
+
 def clean(text):
     return re.sub(r'\[[A-Z_]+\]', '', text).replace('  ', ' ').strip()  # buang penanda [JEDA] dll
 
 
 def speak(text, mp3):
-    asyncio.run(edge_tts.Communicate(text, VOICE, rate=RATE).save(mp3))
+    asyncio.run(edge_tts.Communicate(text, VOICE, rate=RATE, pitch=PITCH).save(mp3))
 
 
 def download(url, dest):
@@ -45,7 +53,7 @@ def download(url, dest):
 
 
 def cartoon_image(prompt, dest, seed):
-    """Gambar kartun dari Cloudflare Workers AI (FLUX.1 schnell), gratis 10.000 neuron per hari."""
+    """Gambar 3D diorama dari Cloudflare Workers AI (FLUX.1 schnell), gratis 10.000 neuron per hari."""
     global LAST_IMAGE_ERROR
     if not (CF_ACCOUNT and CF_TOKEN):
         LAST_IMAGE_ERROR = ('secret CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_API_TOKEN belum terbaca '
@@ -53,8 +61,10 @@ def cartoon_image(prompt, dest, seed):
         return None
     url = ('https://api.cloudflare.com/client/v4/accounts/' + CF_ACCOUNT +
            '/ai/run/@cf/black-forest-labs/flux-1-schnell')
-    payload = {'prompt': (STYLE + prompt)[:1900], 'steps': 5}  # model ini tidak menerima 'seed'
-    for attempt in range(4):
+    # ukuran vertikal dicoba dulu; bila model menolak parameter, parameter itu dibuang otomatis
+    payload = {'prompt': (STYLE + prompt)[:1900], 'steps': 5, 'width': 768, 'height': 1344}
+    fails = 0
+    for _ in range(8):
         try:
             r = requests.post(url, headers={'Authorization': 'Bearer ' + CF_TOKEN}, timeout=120, json=payload)
             img = None
@@ -68,7 +78,6 @@ def cartoon_image(prompt, dest, seed):
             LAST_IMAGE_ERROR = 'Cloudflare HTTP ' + str(r.status_code) + ': ' + r.text[:250]
             if r.status_code == 429 and ('neurons' in r.text or '4006' in r.text):
                 raise QuotaExceeded('jatah gambar harian Cloudflare habis (reset sekitar pukul 07:00 WIB)')
-            # bila Cloudflare menolak sebuah parameter, buang parameter itu lalu coba lagi
             m = re.search(r"properties '/(\w+)'", r.text)
             if r.status_code == 400 and m and m.group(1) in payload and m.group(1) != 'prompt':
                 payload.pop(m.group(1))
@@ -77,13 +86,16 @@ def cartoon_image(prompt, dest, seed):
             raise
         except Exception as e:
             LAST_IMAGE_ERROR = 'Cloudflare error: ' + str(e)[:250]
-        print('gambar gagal (percobaan %d): %s' % (attempt + 1, LAST_IMAGE_ERROR))
-        time.sleep(6 * (attempt + 1))
+        fails += 1
+        print('gambar gagal (percobaan %d): %s' % (fails, LAST_IMAGE_ERROR))
+        if fails >= 3:
+            break
+        time.sleep(6 * fails)
     return None
 
 
 def fetch_visual(scene, dest, seed=0):
-    # semua visual harus kartun; bila gagal, pakai latar warna polos (tidak pernah foto asli)
+    # semua visual harus 3D diorama; bila gagal, pakai latar warna polos (tidak pernah foto asli)
     if scene.get('type') == 'cartoon' and scene.get('image_prompt'):
         return cartoon_image(scene['image_prompt'], dest + '.jpg', seed)
     return None
@@ -93,7 +105,7 @@ FONT = next((f for f in ('/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
                          '/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf') if os.path.exists(f)), '')
 
 
-def wrap_headline(text, width=16):
+def wrap_headline(text, width=14):
     """Bersihkan dan bagi kata kunci menjadi maksimal 2 baris pendek."""
     text = re.sub(r'[^\w\s\-.,/&+$]', '', text or '').strip().upper()
     lines, cur = [], ''
@@ -109,14 +121,31 @@ def wrap_headline(text, width=16):
 
 
 def headline_filter(txtfile):
+    # judul emas di bagian atas, tanpa kotak, dengan garis tepi hitam
     font = ('fontfile=' + FONT + ':') if FONT else ''
-    return ('drawtext=' + font + 'textfile=' + txtfile + ':fontsize=64:fontcolor=white:'
-            'box=1:boxcolor=black@0.55:boxborderw=24:line_spacing=10:x=(w-text_w)/2:y=100')
+    return ('drawtext=' + font + 'textfile=' + txtfile + ':fontsize=88:fontcolor=0xF2D58A:'
+            'borderw=6:bordercolor=black:line_spacing=12:x=(w-text_w)/2:y=190')
 
 
-def make_segment(vis, d, out, headline=''):
+def motion(kind, frames):
+    """Gerak kamera bervariasi per potongan: zoom masuk, zoom keluar, geser kanan, geser kiri."""
+    k = kind % 4
+    cx, cy = 'iw/2-(iw/zoom/2)', 'ih/2-(ih/zoom/2)'
+    if k == 0:
+        z, x, y = 'min(1+0.0007*on,1.14)', cx, cy
+    elif k == 1:
+        z, x, y = 'max(1.14-0.0007*on,1)', cx, cy
+    elif k == 2:
+        z, x, y = '1.12', '(iw-iw/zoom)*on/' + str(max(frames, 1)), cy
+    else:
+        z, x, y = '1.12', '(iw-iw/zoom)*(1-on/' + str(max(frames, 1)) + ')', cy
+    return 'z=' + Q + z + Q + ':x=' + Q + x + Q + ':y=' + Q + y + Q
+
+
+def make_segment(vis, d, out, headline='', kind=0):
     t = '%.2f' % d
     wd = os.path.dirname(out)
+    frames = int(d * 30)
     hl = wrap_headline(headline)
     hfilter = ''
     if hl:  # teks ditulis ke file agar aman dari karakter khusus
@@ -124,14 +153,20 @@ def make_segment(vis, d, out, headline=''):
         with open(os.path.join(wd, name), 'w', encoding='utf-8') as f:
             f.write(hl)
         hfilter = headline_filter(name)
+    extra = (',' + hfilter) if hfilter else ''
     if vis and vis['kind'] == 'image':
-        # gambar kartun persegi di tengah atas, latar = gambar yang sama diburamkan, zoom pelan
-        zp = ('zoompan=z=' + Q + 'min(1+0.0007*on,1.14)' + Q + ':x=' + Q + 'iw/2-(iw/zoom/2)' + Q +
-              ':y=' + Q + 'ih/2-(ih/zoom/2)' + Q + ':d=1:s=1080x1080:fps=30')
-        fc = ('[0:v]split=2[a][b];'
-              '[a]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=30:4,eq=brightness=-0.1[bg];'
-              '[b]scale=1620:1620:force_original_aspect_ratio=increase,crop=1620:1620,' + zp + '[fg];'
-              '[bg][fg]overlay=0:260' + (',' + hfilter if hfilter else '') + ',format=yuv420p[v]')
+        w, h = image_size(vis['path'])
+        if h >= w * 1.4:
+            # gambar vertikal: tampil penuh seperti video referensi
+            fc = ('[0:v]scale=1620:2880:force_original_aspect_ratio=increase,crop=1620:2880,'
+                  'zoompan=' + motion(kind, frames) + ':d=1:s=1080x1920:fps=30' + extra + ',format=yuv420p[v]')
+        else:
+            # gambar persegi: di tengah atas, latar = gambar yang sama diburamkan
+            fc = ('[0:v]split=2[a][b];'
+                  '[a]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=30:4,eq=brightness=-0.1[bg];'
+                  '[b]scale=1620:1620:force_original_aspect_ratio=increase,crop=1620:1620,'
+                  'zoompan=' + motion(kind, frames) + ':d=1:s=1080x1080:fps=30[fg];'
+                  '[bg][fg]overlay=0:260' + extra + ',format=yuv420p[v]')
         sh(['ffmpeg', '-y', '-loop', '1', '-framerate', '30', '-t', t, '-i', vis['path'],
             '-filter_complex', fc, '-map', '[v]'] + ENC + [out], cwd=wd)
     else:  # cadangan: latar warna brand
@@ -146,29 +181,44 @@ def concat(files, out):
     sh(['ffmpeg', '-y', '-f', 'concat', '-safe', '0', '-i', lst, '-c', 'copy', out])
 
 
-def ts(sec):
-    h, rem = divmod(sec, 3600)
-    m, s = divmod(rem, 60)
-    return '%02d:%02d:%02d,%03d' % (h, m, int(s), int((s % 1) * 1000))
+def ats(sec):
+    cs = int(round(sec * 100))
+    h, rem = divmod(cs, 360000)
+    m, rem = divmod(rem, 6000)
+    s, c = divmod(rem, 100)
+    return '%d:%02d:%02d.%02d' % (h, m, s, c)
 
 
-def chunk_words(text, n=6):
-    """Pecah kalimat jadi potongan pendek (maks 6 kata) agar subtitle tidak menutupi layar."""
+def chunk_words(text, n=4):
+    """Pecah kalimat jadi potongan pendek (maks 4 kata) seperti teks cepat di video referensi."""
     chunks, cur = [], []
     for w in text.split():
         cur.append(w)
-        if len(cur) >= n or (w[-1] in '.,!?;:' and len(cur) >= 3):
+        if len(cur) >= n or (w[-1] in '.,!?;:' and len(cur) >= 2):
             chunks.append(' '.join(cur))
             cur = []
     if cur:
-        if chunks and len(cur) < 3:
+        if chunks and len(cur) < 2:
             chunks[-1] += ' ' + ' '.join(cur)
         else:
             chunks.append(' '.join(cur))
     return chunks
 
 
-def srt_cues(text, start, d):
+def highlight(chunk):
+    """Warnai satu kata kunci (angka, atau kata terpanjang) dengan kuning-oranye."""
+    words = chunk.split()
+    idx = next((k for k, w in enumerate(words) if re.search(r'\d', w)), None)
+    if idx is None:
+        best = max((len(re.sub(r'\W', '', w)), k) for k, w in enumerate(words))
+        if best[0] >= 5:
+            idx = best[1]
+    if idx is not None:
+        words[idx] = '{\\c' + HIGHLIGHT + '}' + words[idx] + '{\\c&HFFFFFF&}'
+    return ' '.join(words)
+
+
+def sub_cues(text, start, d):
     chunks = chunk_words(text)
     total = sum(len(c) for c in chunks) or 1
     span, t, cues = d - 0.25, start, []
@@ -179,9 +229,32 @@ def srt_cues(text, start, d):
     return cues
 
 
+ASS_HEAD = '''[Script Info]
+ScriptType: v4.00+
+PlayResX: 1080
+PlayResY: 1920
+WrapStyle: 0
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,DejaVu Sans,66,&H00FFFFFF,&H00FFFFFF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,6,0,2,70,70,560,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+'''
+
+
+def write_ass(path, cues):
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write(ASS_HEAD)
+        for a, b, c in cues:
+            f.write('Dialogue: 0,%s,%s,Default,,0,0,0,,%s\n' % (ats(a), ats(b), highlight(c)))
+
+
 def mux(workdir):
     """Gabungkan video + suara + subtitle (+ musik bila ada) menjadi final.mp4."""
-    vf = '[0:v]subtitles=subs.srt:force_style=' + Q + SUB_STYLE + Q + '[v]'
+    vf = '[0:v]subtitles=subs.ass[v]'
     music = sorted(glob.glob(os.path.join(os.path.dirname(__file__), '..', 'assets', 'music', '*.mp3')))
     cmd = ['ffmpeg', '-y', '-i', 'video.mp4', '-i', 'voice.wav']
     if music:  # musik latar sangat pelan di bawah suara
@@ -197,33 +270,41 @@ def mux(workdir):
 
 def render(scenes, visual_plan, workdir, seed=0):
     plan = {v['n']: v for v in visual_plan}
-    items = []
+    raw = []
     for i, sc in enumerate(scenes):  # 1) suara untuk tiap adegan
         text = clean(sc['text'])
-        mp3, wav = workdir + '/a%d.mp3' % i, workdir + '/a%d.wav' % i
+        mp3 = workdir + '/a%d.mp3' % i
         speak(text, mp3)
-        sh(['ffmpeg', '-y', '-i', mp3, '-af', 'apad=pad_dur=0.25', '-ar', '44100', '-ac', '2', wav])
-        items.append({'n': sc['n'], 'text': text, 'wav': wav, 'd': duration(wav)})
+        raw.append({'n': sc['n'], 'text': text, 'mp3': mp3, 'raw': duration(mp3)})
+    # 2) paskan kecepatan bicara agar total mendekati TARGET_SEC (hanya dalam batas wajar 0.9x sampai 1.18x)
+    pad = 0.25
+    f = sum(x['raw'] for x in raw) / max(TARGET_SEC - pad * len(raw), 1)
+    f = min(max(f, 0.9), 1.18)
+    items = []
+    for i, x in enumerate(raw):
+        wav = workdir + '/a%d.wav' % i
+        sh(['ffmpeg', '-y', '-i', x['mp3'], '-af', 'atempo=%.3f,apad=pad_dur=%.2f' % (f, pad),
+            '-ar', '44100', '-ac', '2', wav])
+        items.append({'n': x['n'], 'text': x['text'], 'wav': wav, 'd': duration(wav)})
     segs, cues, used, t = [], [], [], 0.0
     n_groups = (len(items) + SCENES_PER_IMAGE - 1) // SCENES_PER_IMAGE
-    for g in range(n_groups):  # 2) satu gambar kartun untuk beberapa adegan berurutan
+    for g in range(n_groups):  # 2) satu gambar untuk beberapa adegan berurutan
         group = items[g * SCENES_PER_IMAGE:(g + 1) * SCENES_PER_IMAGE]
         spec = plan.get(group[0]['n'], {})
         vis = fetch_visual(spec, workdir + '/m%d' % g, seed)
         if vis:
             used.append(vis)
         elif g == 0 and spec.get('type') == 'cartoon':
-            raise RuntimeError('Gambar kartun gagal dibuat: ' + LAST_IMAGE_ERROR)  # jangan render video kosong
+            raise RuntimeError('Gambar gagal dibuat: ' + LAST_IMAGE_ERROR)  # jangan render video kosong
         seg = workdir + '/v%d.mp4' % g
-        make_segment(vis, sum(x['d'] for x in group), seg, spec.get('on_screen_text', ''))
+        make_segment(vis, sum(x['d'] for x in group), seg, spec.get('on_screen_text', ''), g)
         segs.append(seg)
         for x in group:
-            cues += srt_cues(x['text'], t, x['d'])
+            cues += sub_cues(x['text'], t, x['d'])
             t += x['d']
     if len(used) < max(1, n_groups // 2):  # terlalu banyak potongan tanpa gambar
-        raise RuntimeError('Gambar kartun gagal dibuat: hanya %d dari %d (%s)' % (len(used), n_groups, LAST_IMAGE_ERROR))
+        raise RuntimeError('Gambar gagal dibuat: hanya %d dari %d (%s)' % (len(used), n_groups, LAST_IMAGE_ERROR))
     concat(segs, workdir + '/video.mp4')
     concat([x['wav'] for x in items], workdir + '/voice.wav')
-    with open(workdir + '/subs.srt', 'w', encoding='utf-8') as f:
-        f.write('\n'.join('%d\n%s --> %s\n%s\n' % (i + 1, ts(a), ts(b), c) for i, (a, b, c) in enumerate(cues)))
+    write_ass(workdir + '/subs.ass', cues)
     return mux(workdir), used
