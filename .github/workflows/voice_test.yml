@@ -1,0 +1,30 @@
+name: voice_test
+on:
+  workflow_dispatch:
+    inputs:
+      rate:
+        description: 'Kecepatan, contoh +8% atau -5%'
+        default: '+8%'
+      pitch:
+        description: 'Nada, contoh -8Hz (lebih berat) atau +6Hz (lebih ringan)'
+        default: '+0Hz'
+      text:
+        description: 'Kalimat contoh (kosongkan untuk contoh bawaan)'
+        default: ''
+jobs:
+  voice:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      RATE: ${{ inputs.rate }}
+      PITCH: ${{ inputs.pitch }}
+      TEXT: ${{ inputs.text }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install edge-tts requests
+      - run: python nakasa/voice_test.py
