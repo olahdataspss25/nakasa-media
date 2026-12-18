@@ -3,8 +3,8 @@ import requests, edge_tts
 from .common import UA, QuotaExceeded
 
 VOICE = os.getenv('TTS_VOICE') or 'id-ID-ArdiNeural'
-RATE = os.getenv('TTS_RATE') or '+12%'
-PITCH = os.getenv('TTS_PITCH') or '+15Hz'  # nada suara, contoh '-8Hz' lebih berat, '+6Hz' lebih ringan
+RATE = os.getenv('TTS_RATE') or '+8%'
+PITCH = os.getenv('TTS_PITCH') or '+0Hz'  # nada suara, contoh '-8Hz' lebih berat, '+6Hz' lebih ringan
 TARGET_SEC = float(os.getenv('TARGET_SECONDS') or 60)  # durasi video yang dituju
 CF_ACCOUNT = os.getenv('CLOUDFLARE_ACCOUNT_ID', '')
 CF_TOKEN = os.getenv('CLOUDFLARE_API_TOKEN', '')
@@ -61,8 +61,8 @@ def cartoon_image(prompt, dest, seed):
         return None
     url = ('https://api.cloudflare.com/client/v4/accounts/' + CF_ACCOUNT +
            '/ai/run/@cf/black-forest-labs/flux-1-schnell')
-    # ukuran vertikal dicoba dulu; bila model menolak parameter, parameter itu dibuang otomatis
-    payload = {'prompt': (STYLE + prompt)[:1900], 'steps': 5, 'width': 768, 'height': 1344}
+    # model ini tidak menerima ukuran (width/height) atau seed; hanya prompt dan steps
+    payload = {'prompt': (STYLE + prompt)[:1900], 'steps': 5}
     fails = 0
     for _ in range(8):
         try:
@@ -78,9 +78,11 @@ def cartoon_image(prompt, dest, seed):
             LAST_IMAGE_ERROR = 'Cloudflare HTTP ' + str(r.status_code) + ': ' + r.text[:250]
             if r.status_code == 429 and ('neurons' in r.text or '4006' in r.text):
                 raise QuotaExceeded('jatah gambar harian Cloudflare habis (reset sekitar pukul 07:00 WIB)')
-            m = re.search(r"properties '/(\w+)'", r.text)
-            if r.status_code == 400 and m and m.group(1) in payload and m.group(1) != 'prompt':
-                payload.pop(m.group(1))
+            # bila Cloudflare menolak parameter tertentu, buang SEMUA parameter yang disebut lalu coba lagi
+            bad = [x for x in re.findall(r"'/(\w+)'", r.text) if x in payload and x != 'prompt']
+            if r.status_code == 400 and bad:
+                for x in bad:
+                    payload.pop(x)
                 continue
         except QuotaExceeded:
             raise
@@ -127,9 +129,23 @@ def headline_filter(txtfile):
             'borderw=6:bordercolor=black:line_spacing=12:x=(w-text_w)/2:y=190')
 
 
+ORBIT = (os.getenv('ORBIT') or '1') != '0'  # '0' untuk mematikan efek orbit 3D
+
+
+def orbit_filter(left, frames, amp):
+    """Perspektif bertahap: satu sisi gambar terasa mendekat seperti kamera mengitari diorama."""
+    d = Q + 'min(on/' + str(max(frames, 1)) + ',1)*' + str(amp) + Q
+    e = Q + 'H-min(on/' + str(max(frames, 1)) + ',1)*' + str(amp) + Q
+    if left:
+        pts = 'x0=0:y0=' + d + ':x1=W:y1=0:x2=0:y2=' + e + ':x3=W:y3=H'
+    else:
+        pts = 'x0=0:y0=0:x1=W:y1=' + d + ':x2=0:y2=H:x3=W:y3=' + e
+    return 'perspective=' + pts + ':eval=frame:interpolation=linear'
+
+
 def motion(kind, frames):
     """Gerak kamera bervariasi per potongan: zoom masuk, zoom keluar, geser kanan, geser kiri."""
-    k = kind % 4
+    k = kind % 4  # 0 zoom masuk, 1 zoom keluar, 2 geser kanan, 3 geser kiri
     cx, cy = 'iw/2-(iw/zoom/2)', 'ih/2-(ih/zoom/2)'
     if k == 0:
         z, x, y = 'min(1+0.0007*on,1.14)', cx, cy
@@ -156,16 +172,21 @@ def make_segment(vis, d, out, headline='', kind=0):
     extra = (',' + hfilter) if hfilter else ''
     if vis and vis['kind'] == 'image':
         w, h = image_size(vis['path'])
+        k = kind % 6  # 0-3 gerak biasa, 4-5 orbit 3D (kiri/kanan)
+        orbit = ORBIT and k >= 4
+        mk = 0 if k >= 4 else k
         if h >= w * 1.4:
             # gambar vertikal: tampil penuh seperti video referensi
+            persp = (',' + orbit_filter(k == 4, frames, 130)) if orbit else ''
             fc = ('[0:v]scale=1620:2880:force_original_aspect_ratio=increase,crop=1620:2880,'
-                  'zoompan=' + motion(kind, frames) + ':d=1:s=1080x1920:fps=30' + extra + ',format=yuv420p[v]')
+                  'zoompan=' + motion(mk, frames) + ':d=1:s=1080x1920:fps=30' + persp + extra + ',format=yuv420p[v]')
         else:
             # gambar persegi: di tengah atas, latar = gambar yang sama diburamkan
+            persp = (',' + orbit_filter(k == 4, frames, 80)) if orbit else ''
             fc = ('[0:v]split=2[a][b];'
                   '[a]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=30:4,eq=brightness=-0.1[bg];'
                   '[b]scale=1620:1620:force_original_aspect_ratio=increase,crop=1620:1620,'
-                  'zoompan=' + motion(kind, frames) + ':d=1:s=1080x1080:fps=30[fg];'
+                  'zoompan=' + motion(mk, frames) + ':d=1:s=1080x1080:fps=30' + persp + '[fg];'
                   '[bg][fg]overlay=0:260' + extra + ',format=yuv420p[v]')
         sh(['ffmpeg', '-y', '-loop', '1', '-framerate', '30', '-t', t, '-i', vis['path'],
             '-filter_complex', fc, '-map', '[v]'] + ENC + [out], cwd=wd)
