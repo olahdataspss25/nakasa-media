@@ -3,7 +3,7 @@ import requests, edge_tts
 from .common import UA, QuotaExceeded
 
 VOICE = os.getenv('TTS_VOICE') or 'id-ID-ArdiNeural'
-RATE = os.getenv('TTS_RATE') or '+12%'
+RATE = os.getenv('TTS_RATE') or '+16%'
 PITCH = os.getenv('TTS_PITCH') or '+14Hz'  # nada suara, contoh '-8Hz' lebih berat, '+6Hz' lebih ringan
 TARGET_SEC = float(os.getenv('TARGET_SECONDS') or 60)  # durasi video yang dituju
 CF_ACCOUNT = os.getenv('CLOUDFLARE_ACCOUNT_ID', '')
