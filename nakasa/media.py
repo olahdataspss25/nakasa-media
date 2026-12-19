@@ -37,7 +37,13 @@ def image_size(path):
 
 
 def clean(text):
-    return re.sub(r'\[[A-Z_]+\]', '', text).replace('  ', ' ').strip()  # buang penanda [JEDA] dll
+    text = re.sub(r'\[[A-Z_]+\]', '', text).replace('  ', ' ').strip()  # buang penanda [JEDA] dll
+    # pengaman gaya bahasa anak kecil: penonton dipanggil 'kakak', bukan 'kamu'
+    text = re.sub(r'\bkamu\b', 'kakak', text)
+    text = re.sub(r'\bKamu\b', 'Kakak', text)
+    text = re.sub(r'\bkalian\b', 'kakak semua', text)
+    text = re.sub(r'\bKalian\b', 'Kakak semua', text)
+    return text
 
 
 def speak(text, mp3):

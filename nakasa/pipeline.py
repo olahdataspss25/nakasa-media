@@ -78,6 +78,7 @@ def ideation():  # WF-01, dijalankan mingguan
 
 def step_research_script(limit=1):  # WF-02
     items = SB.table('content_items').select('*').in_('status', ['SELECTED', 'RESEARCHED', 'REVISE']).limit(limit).execute().data
+    done = 0
     for c in items:
         cid, meta = c['id'], (c.get('meta') or {})
         try:
@@ -133,6 +134,7 @@ def step_research_script(limit=1):  # WF-02
                 set_status(cid, 'FAILED', meta={**meta, 'fail_reason': reason, 'fc_score': fc.get('accuracy_score')})
                 tg_send('Naskah gagal fact-check 3x: ' + c['title'] + '\nSkor terakhir: ' +
                         str(fc.get('accuracy_score')) + '\nAlasan: ' + reason[:500])
+                done += 1
                 continue
             sc, fc = best
             risk = 'high' if fc.get('sensitivity') == 'high' else c['risk']
@@ -142,14 +144,17 @@ def step_research_script(limit=1):  # WF-02
             else:
                 request_approval(cid, 2, c['title'] + '\nSkor akurasi: ' + str(fc.get('accuracy_score')) +
                                  ' | Sensitivitas: ' + str(fc.get('sensitivity')) + '\n\n' + sc['script'][:3000])  # Gerbang 2
+            done += 1
         except QuotaExceeded:
             raise  # kuota habis: hentikan tick, jangan hitung sebagai kegagalan topik
         except Exception as e:
             bump_fail(c, 'research_fail', e)
+    return done
 
 
 def step_produce(limit=1):  # WF-04 + WF-05 (QA)
     items = SB.table('content_items').select('*').eq('status', 'APPROVED_SCRIPT').limit(limit).execute().data
+    done = 0
     for c in items:
         cid, title = c['id'], c['title']
         work = tempfile.mkdtemp(prefix='nakasa_')
@@ -164,6 +169,7 @@ def step_produce(limit=1):  # WF-04 + WF-05 (QA)
             if not 25 <= dur <= 90 or mb > 45:  # QA otomatis
                 set_status(cid, 'FAILED')
                 tg_send('QA gagal: ' + title + ' | durasi ' + str(round(dur)) + ' dtk, ' + str(round(mb)) + ' MB')
+                done += 1
                 continue
             if auto_mode() and c['risk'] != 'high':
                 # MODE OTOMATIS: kirim video langsung ke Telegram, hanya ada tombol Hapus.
@@ -175,6 +181,7 @@ def step_produce(limit=1):  # WF-04 + WF-05 (QA)
                 if not res.get('ok'):
                     raise RuntimeError('Telegram menolak video: ' + str(res)[:200])
                 set_status(cid, 'QA_PASSED')
+                done += 1
                 continue
             path = cid + '/' + str(int(time.time())) + '.mp4'
             with open(out, 'rb') as f:
@@ -192,6 +199,7 @@ def step_produce(limit=1):  # WF-04 + WF-05 (QA)
                     'idempotency_key': cid + ':' + plat, 'status': 'pending'}, on_conflict='idempotency_key').execute()
             set_status(cid, 'QA_PASSED')
             request_approval(cid, 3, title + '\nDurasi ' + str(round(dur)) + ' dtk\n\n' + hc['captions']['youtube'], out)  # Gerbang 3
+            done += 1
         except QuotaExceeded:
             raise
         except Exception as e:
@@ -199,6 +207,7 @@ def step_produce(limit=1):  # WF-04 + WF-05 (QA)
             bump_fail(c, 'produce_fail', e, limit=1 if 'belum terbaca' in str(e) else 3)
         finally:
             shutil.rmtree(work, ignore_errors=True)
+    return done
 
 
 def notify_quota(e):
@@ -211,14 +220,20 @@ def notify_quota(e):
         set_setting('quota_notice_ts', time.time())
 
 
-def tick():  # dijalankan GitHub Actions tiap 30 menit
+TICK_BUDGET_SEC = int(os.getenv('TICK_BUDGET_MIN') or 20) * 60  # mulai putaran baru hanya jika belum lewat batas ini
+
+
+def tick():  # dipicu penjadwal; satu jalan bisa memproses beberapa topik berturut-turut
     if setting('production_paused', False):
         log('info', 'tick', 'produksi dijeda')
         return
     poll_telegram()
-    for step in (step_research_script, step_produce, step_publish):
-        try:
-            step()
-        except QuotaExceeded as e:
-            notify_quota(e)
-            break
+    start = time.time()
+    try:
+        while True:
+            did = step_research_script() + step_produce()
+            step_publish()
+            if not did or time.time() - start > TICK_BUDGET_SEC:
+                break
+    except QuotaExceeded as e:
+        notify_quota(e)
