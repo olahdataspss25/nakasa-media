@@ -3,12 +3,13 @@ import requests, edge_tts
 from .common import UA, QuotaExceeded
 
 VOICE = os.getenv('TTS_VOICE') or 'id-ID-ArdiNeural'
-RATE = os.getenv('TTS_RATE') or '+16%'
-PITCH = os.getenv('TTS_PITCH') or '+14Hz'  # nada suara, contoh '-8Hz' lebih berat, '+6Hz' lebih ringan
+RATE = os.getenv('TTS_RATE') or '+8%'
+PITCH = os.getenv('TTS_PITCH') or '+0Hz'  # nada suara, contoh '-8Hz' lebih berat, '+6Hz' lebih ringan
 TARGET_SEC = float(os.getenv('TARGET_SECONDS') or 60)  # durasi video yang dituju
+VOICE_SHIFT = float(os.getenv('TTS_SHIFT') or 1.0)  # 1.0 = suara asli; 1.10-1.30 membuat suara terdengar lebih kecil (anak)
 CF_ACCOUNT = os.getenv('CLOUDFLARE_ACCOUNT_ID', '')
 CF_TOKEN = os.getenv('CLOUDFLARE_API_TOKEN', '')
-SCENES_PER_IMAGE = max(2, int(os.getenv('SCENES_PER_IMAGE') or 3))  # hemat jatah gambar: 1 gambar untuk 2 adegan
+SCENES_PER_IMAGE = max(1, int(os.getenv('SCENES_PER_IMAGE') or 2))  # hemat jatah gambar: 1 gambar untuk 2 adegan
 Q = chr(39)  # tanda kutip tunggal, dipakai di dalam filter FFmpeg
 LAST_IMAGE_ERROR = ''
 ENC = ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p', '-an']
@@ -310,8 +311,11 @@ def render(scenes, visual_plan, workdir, seed=0):
     items = []
     for i, x in enumerate(raw):
         wav = workdir + '/a%d.wav' % i
-        sh(['ffmpeg', '-y', '-i', x['mp3'], '-af', 'atempo=%.3f,apad=pad_dur=%.2f' % (f, pad),
-            '-ar', '44100', '-ac', '2', wav])
+        af = 'atempo=%.3f' % f
+        if abs(VOICE_SHIFT - 1.0) > 0.001:  # naikkan nada dan warna suara tanpa mengubah durasi
+            af += ',aresample=44100,asetrate=%d,aresample=44100,atempo=%.4f' % (int(44100 * VOICE_SHIFT), 1.0 / VOICE_SHIFT)
+        af += ',apad=pad_dur=%.2f' % pad
+        sh(['ffmpeg', '-y', '-i', x['mp3'], '-af', af, '-ar', '44100', '-ac', '2', wav])
         items.append({'n': x['n'], 'text': x['text'], 'wav': wav, 'd': duration(wav)})
     segs, cues, used, t = [], [], [], 0.0
     n_groups = (len(items) + SCENES_PER_IMAGE - 1) // SCENES_PER_IMAGE

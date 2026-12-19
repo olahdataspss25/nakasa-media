@@ -1,4 +1,4 @@
-import os, time, shutil, tempfile, datetime as dt
+import os, re, time, shutil, tempfile, datetime as dt
 from .common import (SB, llm, log, setting, set_setting, set_status, bump_fail, request_approval,
                      poll_telegram, tg_send, tg_video, QuotaExceeded)
 from .sources import gather_sources, fetch_news, fetch_wiki_feed, page_exists
@@ -29,13 +29,51 @@ def researchable(ideas, minimum=12):
     return ok + rest[:max(0, minimum - len(ok))]
 
 
+def kata(t):
+    return set(w for w in re.findall(r'[a-z0-9]+', (t or '').lower()) if len(w) > 3)
+
+
+def riwayat_topik(days=180):
+    """Semua judul yang pernah diajukan (termasuk yang ditolak atau tidak dipilih) dan judul Wikipedia yang pernah dipakai."""
+    since = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)).isoformat()
+    items = SB.table('content_items').select('title,meta').gte('created_at', since).order('created_at', desc=True).execute().data
+    ideas = SB.table('ideas').select('title').gte('created_at', since).order('created_at', desc=True).execute().data
+    titles = list(dict.fromkeys([x['title'] for x in items] + [x['title'] for x in ideas]))
+    wikis = {((x.get('meta') or {}).get('wiki') or '').strip().lower() for x in items}
+    wikis.discard('')
+    return titles, wikis
+
+
+def kembar(idea, words_list, wikis):
+    """Ide dianggap kembar bila halaman Wikipedia-nya sama atau katanya sangat mirip dengan judul lama."""
+    w = (idea.get('wiki_title') or '').strip().lower()
+    if w and w in wikis:
+        return True
+    a = kata(idea.get('title'))
+    return any(a and b and len(a & b) / len(a | b) >= 0.5 for b in words_list)
+
+
 def ideation():  # WF-01, dijalankan mingguan
-    since = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=60)).isoformat()
-    recent = [r['title'] for r in SB.table('content_items').select('title').gte('created_at', since).execute().data]
-    raw = llm('trend_scout', {'today': dt.date.today().isoformat(), 'news': fetch_news(),
-                              'wiki_feed': fetch_wiki_feed(), 'avoid_titles': recent}, 0.9)['ideas']
-    raw = researchable(raw)  # buang ide yang tidak punya halaman Wikipedia (sulit diriset)
+    titles, wikis = riwayat_topik()
+    old_words = [kata(t) for t in titles]
+    fresh = []
+    for _ in range(2):  # bila banyak ide kembar, minta sekali lagi
+        avoid = (titles + [f['title'] for f in fresh])[:200]
+        raw = llm('trend_scout', {'today': dt.date.today().isoformat(), 'news': fetch_news(),
+                                  'wiki_feed': fetch_wiki_feed(), 'avoid_titles': avoid}, 0.9)['ideas']
+        words = old_words + [kata(f['title']) for f in fresh]
+        cand = []
+        for i in raw:
+            if i.get('title') and not kembar(i, words + [kata(c['title']) for c in cand], wikis):
+                cand.append(i)
+        fresh += researchable(cand)  # utamakan yang punya halaman Wikipedia
+        if len(fresh) >= 12:
+            break
+    raw = fresh
     wiki_by_title = {i.get('title'): (i.get('wiki_title') or '').strip() for i in raw}
+    recent = titles[:200]
+    if len(raw) < 6:
+        tg_send('Hanya ' + str(len(raw)) + ' topik baru yang ditemukan karena sebagian besar mirip dengan topik lama.')
     rows = []
     for i in raw:
         if i.get('pillar') in PILLARS:
@@ -171,18 +209,6 @@ def step_produce(limit=1):  # WF-04 + WF-05 (QA)
                 tg_send('QA gagal: ' + title + ' | durasi ' + str(round(dur)) + ' dtk, ' + str(round(mb)) + ' MB')
                 done += 1
                 continue
-            if auto_mode() and c['risk'] != 'high':
-                # MODE OTOMATIS: kirim video langsung ke Telegram, hanya ada tombol Hapus.
-                # Unduh videonya bila menarik. Tidak ada yang disimpan di Supabase (hemat ruang).
-                tags = ' '.join('#' + h.lstrip('#') for h in hc['hashtags']['tiktok'])
-                cap = (hc['titles'][0] + '\n[' + c['pillar'] + '] ' + str(round(dur)) + ' dtk\n\n' +
-                       hc['captions']['tiktok'] + '\n' + tags)
-                res = tg_video(out, cap, [[{'text': '🗑 Hapus', 'callback_data': 'del:' + cid}]])
-                if not res.get('ok'):
-                    raise RuntimeError('Telegram menolak video: ' + str(res)[:200])
-                set_status(cid, 'QA_PASSED')
-                done += 1
-                continue
             path = cid + '/' + str(int(time.time())) + '.mp4'
             with open(out, 'rb') as f:
                 SB.storage.from_('renders').upload(path, f.read(), {'content-type': 'video/mp4', 'upsert': 'true'})
@@ -197,6 +223,18 @@ def step_produce(limit=1):  # WF-04 + WF-05 (QA)
                     'content_id': cid, 'platform': plat, 'title': hc['titles'][0],
                     'caption': hc['captions'][plat], 'hashtags': hc['hashtags'][plat],
                     'idempotency_key': cid + ':' + plat, 'status': 'pending'}, on_conflict='idempotency_key').execute()
+            if auto_mode() and c['risk'] != 'high':
+                # MODE OTOMATIS: video ke Telegram dengan tombol Upload (ke media sosial) dan Hapus
+                tags = ' '.join('#' + h.lstrip('#') for h in hc['hashtags']['tiktok'])
+                cap = (hc['titles'][0] + '\n[' + c['pillar'] + '] ' + str(round(dur)) + ' dtk\n\n' +
+                       hc['captions']['tiktok'] + '\n' + tags)
+                res = tg_video(out, cap, [[{'text': '🚀 Upload', 'callback_data': 'up:' + cid},
+                                           {'text': '🗑 Hapus', 'callback_data': 'del:' + cid}]])
+                if not res.get('ok'):
+                    raise RuntimeError('Telegram menolak video: ' + str(res)[:200])
+                set_status(cid, 'QA_PASSED')
+                done += 1
+                continue
             set_status(cid, 'QA_PASSED')
             request_approval(cid, 3, title + '\nDurasi ' + str(round(dur)) + ' dtk\n\n' + hc['captions']['youtube'], out)  # Gerbang 3
             done += 1
@@ -231,8 +269,7 @@ def tick():  # dipicu penjadwal; satu jalan bisa memproses beberapa topik bertur
     start = time.time()
     try:
         while True:
-            did = step_research_script() + step_produce()
-            step_publish()
+            did = step_research_script() + step_produce() + (step_publish() or 0)
             if not did or time.time() - start > TICK_BUDGET_SEC:
                 break
     except QuotaExceeded as e:

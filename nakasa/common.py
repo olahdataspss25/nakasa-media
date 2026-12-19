@@ -146,6 +146,24 @@ def request_approval(cid, gate, text, video_path=None):
     return tg_video(video_path, head + text, kb) if video_path else tg_send(head + text, kb)
 
 
+def storage_path(url):
+    return url.split('/renders/', 1)[1].split('?')[0]
+
+
+def drop_render(cid):
+    """Hapus file video di Supabase Storage (dan catatannya) agar penyimpanan gratis tidak penuh."""
+    try:
+        rows = SB.table('assets').select('id,url').eq('content_id', cid).eq('kind', 'render').execute().data
+        for r in rows:
+            try:
+                SB.storage.from_('renders').remove([storage_path(r['url'])])
+            except Exception:
+                pass
+            SB.table('assets').delete().eq('id', r['id']).execute()
+    except Exception as e:
+        log('warn', 'drop_render', str(e))
+
+
 def poll_telegram():
     # baca tombol yang ditekan CEO sejak tick terakhir; trigger SQL memindahkan status konten
     offset = int(setting('tg_offset', 0))
@@ -156,8 +174,18 @@ def poll_telegram():
         if not cq or str(cq['from']['id']) != str(TG_CHAT):
             continue
         data = cq['data']
+        if data == 'noop':
+            tg('answerCallbackQuery', callback_query_id=cq['id'], text='Sedang diproses')
+            continue
+        if data.startswith('up:'):  # tombol Upload: masuk antrean unggah ke media sosial
+            SB.table('content_items').update({'status': 'APPROVED_FINAL'}).eq('id', data[3:]).eq('status', 'QA_PASSED').execute()
+            tg('answerCallbackQuery', callback_query_id=cq['id'], text='Masuk antrean upload')
+            tg('editMessageReplyMarkup', chat_id=TG_CHAT, message_id=cq['message']['message_id'],
+               reply_markup={'inline_keyboard': [[{'text': '⏳ Menunggu diunggah...', 'callback_data': 'noop'}]]})
+            continue
         if data.startswith('del:'):  # tombol Hapus pada video mode otomatis
             SB.table('content_items').update({'status': 'REJECTED'}).eq('id', data[4:]).execute()
+            drop_render(data[4:])
             tg('answerCallbackQuery', callback_query_id=cq['id'], text='Dihapus')
             tg('deleteMessage', chat_id=TG_CHAT, message_id=cq['message']['message_id'])
             continue

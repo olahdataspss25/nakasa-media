@@ -1,7 +1,7 @@
 import os, datetime as dt
 import requests
-from .common import SB, llm, tg_send
-from .publish import yt_client, G
+from .common import SB, llm, tg_send, storage_path
+from .publish import yt_client, G, ig_token, refresh_ig_token
 
 
 def collect_metrics():
@@ -15,7 +15,7 @@ def collect_metrics():
             SB.table('metrics').insert({'publication_id': yt[v['id']]['id'], 'views': int(s.get('viewCount', 0)),
                                         'likes': int(s.get('likeCount', 0)),
                                         'comments': int(s.get('commentCount', 0))}).execute()
-    tok = os.getenv('IG_ACCESS_TOKEN')
+    tok = ig_token()
     for p in pubs:
         if p['platform'] == 'instagram' and tok:
             r = requests.get(G + '/' + p['platform_post_id'], timeout=30,
@@ -46,8 +46,21 @@ def daily_report():
             '\nMenunggu persetujuan: ' + str(len(pending)))
 
 
+def cleanup_storage(days=5):
+    """Hapus video lama yang tidak jadi diunggah, supaya penyimpanan gratis (1 GB) tidak penuh."""
+    since = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)).isoformat()
+    for r in SB.table('assets').select('id,url').eq('kind', 'render').lt('created_at', since).execute().data:
+        try:
+            SB.storage.from_('renders').remove([storage_path(r['url'])])
+        except Exception:
+            pass
+        SB.table('assets').delete().eq('id', r['id']).execute()
+
+
 def run_daily():
     collect_metrics()
+    refresh_ig_token()
+    cleanup_storage()
     daily_report()
     if dt.date.today().weekday() == 0:  # Senin
         weekly_insight()
