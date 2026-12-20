@@ -1,7 +1,7 @@
 name: weekly
 on:
   schedule:
-    - cron: '0 12 * * 0'
+    - cron: '0 0 * * *'
   workflow_dispatch:
 concurrency:
   group: nakasa-weekly
@@ -17,6 +17,7 @@ jobs:
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       GEMINI_MODEL: ${{ secrets.GEMINI_MODEL }}
+      GEMINI_FALLBACK_MODEL: ${{ secrets.GEMINI_FALLBACK_MODEL }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
