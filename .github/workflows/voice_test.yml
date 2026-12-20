@@ -2,12 +2,22 @@ name: voice_test
 on:
   workflow_dispatch:
     inputs:
+      voice:
+        description: 'Suara dasar'
+        type: choice
+        options:
+          - id-ID-GadisNeural
+          - id-ID-ArdiNeural
+        default: id-ID-GadisNeural
       rate:
         description: 'Kecepatan, contoh +8% atau -5%'
-        default: '+8%'
+        default: '+15%'
       pitch:
-        description: 'Nada, contoh -8Hz (lebih berat) atau +6Hz (lebih ringan)'
-        default: '+0Hz'
+        description: 'Nada, contoh +6Hz atau -8Hz'
+        default: '+8Hz'
+      shift:
+        description: 'Geser nada anak (1.00 = asli; coba 1.10 sampai 1.30)'
+        default: '1.22'
       text:
         description: 'Kalimat contoh (kosongkan untuk contoh bawaan)'
         default: ''
@@ -18,8 +28,10 @@ jobs:
     env:
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      VOICE: ${{ inputs.voice }}
       RATE: ${{ inputs.rate }}
       PITCH: ${{ inputs.pitch }}
+      SHIFT: ${{ inputs.shift }}
       TEXT: ${{ inputs.text }}
     steps:
       - uses: actions/checkout@v4
