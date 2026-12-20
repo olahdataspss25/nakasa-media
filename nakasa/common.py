@@ -1,4 +1,4 @@
-import os, json, re, time, copy, datetime as dt
+import os, sys, json, re, time, copy, traceback, datetime as dt
 import requests
 from supabase import create_client
 
@@ -39,14 +39,20 @@ def set_status(cid, status, **extra):
 
 
 def bump_fail(c, key, err, limit=3):
-    # hitung kegagalan; setelah 3x konten ditandai FAILED dan CEO diberi tahu
+    # hitung kegagalan; setelah 3x konten ditandai FAILED dan CEO diberi tahu (lengkap dengan lokasi galat)
+    where = ''
+    try:
+        fr = traceback.extract_tb(sys.exc_info()[2])[-1]
+        where = ' @ ' + os.path.basename(fr.filename) + ':' + str(fr.lineno) + ' ' + fr.name
+    except Exception:
+        pass
     meta = dict(c.get('meta') or {})
     meta[key] = int(meta.get(key, 0)) + 1
     SB.table('content_items').update({'meta': meta}).eq('id', c['id']).execute()
-    log('error', key, c['title'] + ' | ' + str(err))
+    log('error', key, c['title'] + ' | ' + str(err) + where, {'trace': traceback.format_exc()[-1500:]})
     if meta[key] >= limit:
         set_status(c['id'], 'FAILED')
-        tg_send('GAGAL (' + key + '): ' + c['title'] + '\n' + str(err)[:300])
+        tg_send('GAGAL (' + key + '): ' + c['title'] + '\n' + str(err)[:300] + where)
 
 
 # ---------- LLM (Gemini) ----------

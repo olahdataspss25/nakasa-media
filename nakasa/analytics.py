@@ -1,6 +1,6 @@
 import os, datetime as dt
 import requests
-from .common import SB, llm, tg_send, storage_path
+from .common import SB, llm, log, setting, tg_send, storage_path
 from .publish import yt_client, G, ig_token, refresh_ig_token
 
 
@@ -57,10 +57,54 @@ def cleanup_storage(days=5):
         SB.table('assets').delete().eq('id', r['id']).execute()
 
 
+def _batches(items, n=50):
+    for i in range(0, len(items), n):
+        yield items[i:i + n]
+
+
+def _simpan_riwayat(rows):
+    """Salin judul ke tabel topic_history sebelum dihapus, supaya tidak pernah diusulkan lagi."""
+    try:
+        known = {r['title'] for r in SB.table('topic_history').select('title').limit(1000).execute().data}
+    except Exception:
+        return False  # tabel riwayat belum dibuat: jangan hapus apa pun
+    new = [{'title': r['title'], 'wiki': ((r.get('meta') or {}).get('wiki') or None)}
+           for r in rows if r['title'] not in known]
+    if new:
+        SB.table('topic_history').insert(new).execute()
+    return True
+
+
+def cleanup_topics():
+    """Hapus topik yang tidak disetujui atau sudah lama supaya database tidak menumpuk (judulnya tetap diingat)."""
+    now = dt.datetime.now(dt.timezone.utc)
+    old = lambda d: (now - dt.timedelta(days=d)).isoformat()
+    ttl = int(setting('topic_ttl_days', 2))
+    removed = 0
+    for status, days in (('IDEA', ttl), ('REJECTED', 1), ('ARCHIVED', 1), ('FAILED', 3), ('QA_PASSED', 30), ('PUBLISHED', 30)):
+        rows = (SB.table('content_items').select('id,title,meta').eq('status', status)
+                .lt('updated_at', old(days)).limit(500).execute().data)
+        if rows and _simpan_riwayat(rows):
+            for b in _batches([r['id'] for r in rows]):
+                SB.table('content_items').delete().in_('id', b).execute()
+            removed += len(rows)
+    ideas = SB.table('ideas').select('id,title').lt('created_at', old(7)).limit(500).execute().data
+    if ideas and _simpan_riwayat(ideas):
+        for b in _batches([i['id'] for i in ideas]):
+            used = {r['idea_id'] for r in SB.table('content_items').select('idea_id').in_('idea_id', b).execute().data}
+            free = [i for i in b if i not in used]
+            if free:
+                SB.table('ideas').delete().in_('id', free).execute()
+    SB.table('system_logs').delete().lt('created_at', old(30)).execute()
+    if removed:
+        log('info', 'cleanup', 'topik dihapus: ' + str(removed))
+
+
 def run_daily():
     collect_metrics()
     refresh_ig_token()
     cleanup_storage()
+    cleanup_topics()
     daily_report()
     if dt.date.today().weekday() == 0:  # Senin
         weekly_insight()

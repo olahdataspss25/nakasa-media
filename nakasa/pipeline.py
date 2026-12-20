@@ -38,8 +38,13 @@ def riwayat_topik(days=180):
     since = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)).isoformat()
     items = SB.table('content_items').select('title,meta').gte('created_at', since).order('created_at', desc=True).execute().data
     ideas = SB.table('ideas').select('title').gte('created_at', since).order('created_at', desc=True).execute().data
-    titles = list(dict.fromkeys([x['title'] for x in items] + [x['title'] for x in ideas]))
+    try:  # riwayat jangka panjang (judul yang sudah dihapus dari tabel utama); abaikan bila tabelnya belum dibuat
+        hist = SB.table('topic_history').select('title,wiki').order('created_at', desc=True).limit(1000).execute().data
+    except Exception:
+        hist = []
+    titles = list(dict.fromkeys([x['title'] for x in items] + [x['title'] for x in ideas] + [x['title'] for x in hist]))
     wikis = {((x.get('meta') or {}).get('wiki') or '').strip().lower() for x in items}
+    wikis |= {(x.get('wiki') or '').strip().lower() for x in hist}
     wikis.discard('')
     return titles, wikis
 
@@ -53,7 +58,8 @@ def kembar(idea, words_list, wikis):
     return any(a and b and len(a & b) / len(a | b) >= 0.5 for b in words_list)
 
 
-def ideation():  # WF-01, dijalankan mingguan
+def ideation():  # WF-01, dijalankan tiap hari
+    jumlah = int(setting('topics_per_day', 5))
     titles, wikis = riwayat_topik()
     old_words = [kata(t) for t in titles]
     fresh = []
@@ -66,13 +72,13 @@ def ideation():  # WF-01, dijalankan mingguan
         for i in raw:
             if i.get('title') and not kembar(i, words + [kata(c['title']) for c in cand], wikis):
                 cand.append(i)
-        fresh += researchable(cand)  # utamakan yang punya halaman Wikipedia
-        if len(fresh) >= 12:
+        fresh += researchable(cand, minimum=max(jumlah, 6))  # utamakan yang punya halaman Wikipedia
+        if len(fresh) >= max(jumlah * 2, 10):
             break
     raw = fresh
     wiki_by_title = {i.get('title'): (i.get('wiki_title') or '').strip() for i in raw}
     recent = titles[:200]
-    if len(raw) < 6:
+    if len(raw) < jumlah:
         tg_send('Hanya ' + str(len(raw)) + ' topik baru yang ditemukan karena sebagian besar mirip dengan topik lama.')
     rows = []
     for i in raw:
@@ -86,7 +92,7 @@ def ideation():  # WF-01, dijalankan mingguan
     brief = [{'idea_id': k, 'title': v['title'], 'pillar': v['pillar'], 'angle': v['angle'],
               'skor': {'viral': v['score_viral'], 'edukasi': v['score_edu'], 'visual': v['score_visual'],
                        'aman': v['score_safety']}} for k, v in saved.items()]
-    plan = llm('head_of_content', {'ideas': brief, 'avoid_titles': recent, 'ratio': setting('pillar_ratio')})
+    plan = llm('head_of_content', {'ideas': brief, 'avoid_titles': recent, 'ratio': setting('pillar_ratio'), 'jumlah': jumlah})
     auto, queued, asked = auto_mode(), 0, 0
     for it in plan['items']:
         idea = saved.get(it.get('idea_id'))
@@ -194,7 +200,7 @@ def kirim_sampul(covers, hc):
     """Kirim gambar sampul terpisah (postingan 4:5 dan cerita 9:16) beserta caption-nya."""
     try:
         if covers.get('post'):
-            tg_document(covers['post'], 'SAMPUL POSTINGAN (1080x1350)\n\nCaption postingan:\n' + str(hc.get('post_caption') or hc['captions']['instagram']))
+            tg_document(covers['post'], 'SAMPUL POSTINGAN (1080x1350)\n\nCaption postingan:\n' + str(hc.get('post_caption') or (hc.get('captions') or {}).get('instagram') or ''))
         if covers.get('story'):
             tg_document(covers['story'], 'SAMPUL CERITA / SAMPUL REELS (1080x1920)\n\nCaption cerita:\n' + str(hc.get('story_caption') or ''))
     except Exception as e:
@@ -208,14 +214,21 @@ def step_produce(limit=1):  # WF-04 + WF-05 (QA)
         cid, title = c['id'], c['title']
         work = tempfile.mkdtemp(prefix='nakasa_')
         try:
-            s = (SB.table('scripts').select('*').eq('content_id', cid).eq('verdict', 'PASS')
-                 .order('version', desc=True).limit(1).execute().data[0])
+            rows = (SB.table('scripts').select('*').eq('content_id', cid).eq('verdict', 'PASS')
+                    .order('version', desc=True).limit(1).execute().data)
+            if not rows:  # tidak ada naskah yang lolos: kembalikan ke tahap penulisan naskah
+                log('warn', 'produce', 'tidak ada naskah PASS untuk: ' + title)
+                set_status(cid, 'RESEARCHED')
+                continue
+            s = rows[0]
             vd = llm('visual_director', {'topic': title, 'pillar': c['pillar'], 'scenes': s['scenes']})
             vis = vd['scenes']
             hc = llm('hook_caption', {'topic': title, 'script': s['script']})
+            judul = (hc.get('titles') or [title])[0]
+            capt, tagz = hc.get('captions') or {}, hc.get('hashtags') or {}
             seed = int(cid.replace('-', '')[:6], 16)  # seed sama per video agar gaya kartun konsisten
             out, used, covers = media.render(s['scenes'], vis, work, seed, vd.get('cover_prompt') or '',
-                                             hc.get('cover_title') or hc['titles'][0])
+                                             hc.get('cover_title') or judul)
             dur, mb = media.duration(out), os.path.getsize(out) / 1e6
             if not 25 <= dur <= 90 or mb > 45:  # QA otomatis
                 set_status(cid, 'FAILED')
@@ -240,14 +253,14 @@ def step_produce(limit=1):  # WF-04 + WF-05 (QA)
                                            'source': u['source'], 'license': u['license']}).execute()
             for plat in ('youtube', 'tiktok', 'instagram'):
                 SB.table('publications').upsert({
-                    'content_id': cid, 'platform': plat, 'title': hc['titles'][0],
-                    'caption': hc['captions'][plat], 'hashtags': hc['hashtags'][plat],
+                    'content_id': cid, 'platform': plat, 'title': judul,
+                    'caption': capt.get(plat) or judul, 'hashtags': tagz.get(plat) or [],
                     'idempotency_key': cid + ':' + plat, 'status': 'pending'}, on_conflict='idempotency_key').execute()
             if auto_mode() and c['risk'] != 'high':
                 # MODE OTOMATIS: video ke Telegram dengan tombol Upload (ke media sosial) dan Hapus
-                tags = ' '.join('#' + h.lstrip('#') for h in hc['hashtags']['tiktok'])
-                cap = (hc['titles'][0] + '\n[' + c['pillar'] + '] ' + str(round(dur)) + ' dtk\n\n' +
-                       hc['captions']['tiktok'] + '\n' + tags)
+                tags = ' '.join('#' + h.lstrip('#') for h in (tagz.get('tiktok') or []))
+                cap = (judul + '\n[' + c['pillar'] + '] ' + str(round(dur)) + ' dtk\n\n' +
+                       (capt.get('tiktok') or '') + '\n' + tags)
                 res = tg_video(out, cap, [[{'text': '🚀 Upload', 'callback_data': 'up:' + cid},
                                            {'text': '🗑 Hapus', 'callback_data': 'del:' + cid}]])
                 if not res.get('ok'):

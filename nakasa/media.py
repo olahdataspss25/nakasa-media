@@ -45,6 +45,8 @@ def clean(text):
     # pengaman gaya bahasa anak kecil: penonton dipanggil 'kakak', bukan 'kamu'
     text = re.sub(r'\bkamu\b', 'kakak', text)
     text = re.sub(r'\bKamu\b', 'Kakak', text)
+    text = re.sub(r'[*#_~`<>{}\[\]|\\^]', ' ', text)  # karakter yang bisa membuat mesin suara error
+    text = re.sub(r'\s+', ' ', text).strip()
     text = re.sub(r'\bkalian\b', 'kakak semua', text)
     text = re.sub(r'\bKalian\b', 'Kakak semua', text)
     return text
@@ -300,6 +302,9 @@ def mux(workdir):
 
 def render(scenes, visual_plan, workdir, seed=0, cover_prompt='', cover_title=''):
     plan = {v['n']: v for v in visual_plan}
+    scenes = [dict(sc, n=sc.get('n', i + 1)) for i, sc in enumerate(scenes) if re.search(r'\w', clean(sc.get('text') or ''))]
+    if not scenes:
+        raise RuntimeError('Naskah tidak memiliki adegan bertulisan')
     raw = []
     for i, sc in enumerate(scenes):  # 1) suara untuk tiap adegan
         text = clean(sc['text'])
