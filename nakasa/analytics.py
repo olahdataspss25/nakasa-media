@@ -49,7 +49,7 @@ def daily_report():
 def cleanup_storage(days=5):
     """Hapus video lama yang tidak jadi diunggah, supaya penyimpanan gratis (1 GB) tidak penuh."""
     since = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)).isoformat()
-    for r in SB.table('assets').select('id,url').eq('kind', 'render').lt('created_at', since).execute().data:
+    for r in SB.table('assets').select('id,url').in_('kind', ['render', 'cover']).lt('created_at', since).execute().data:
         try:
             SB.storage.from_('renders').remove([storage_path(r['url'])])
         except Exception:

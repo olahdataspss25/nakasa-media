@@ -136,6 +136,14 @@ def tg_video(path, caption, buttons=None):
     return r.json()
 
 
+def tg_document(path, caption=''):
+    """Kirim file sebagai dokumen agar kualitas gambar asli terjaga (tidak dikompres Telegram)."""
+    with open(path, 'rb') as f:
+        r = requests.post('https://api.telegram.org/bot' + TG_TOKEN + '/sendDocument',
+                          data={'chat_id': TG_CHAT, 'caption': caption[:1000]}, files={'document': f}, timeout=120)
+    return r.json()
+
+
 def request_approval(cid, gate, text, video_path=None):
     SB.table('approvals').delete().eq('content_id', cid).eq('gate', gate).eq('status', 'pending').execute()
     ap = SB.table('approvals').insert({'content_id': cid, 'gate': gate}).execute().data[0]
@@ -153,7 +161,7 @@ def storage_path(url):
 def drop_render(cid):
     """Hapus file video di Supabase Storage (dan catatannya) agar penyimpanan gratis tidak penuh."""
     try:
-        rows = SB.table('assets').select('id,url').eq('content_id', cid).eq('kind', 'render').execute().data
+        rows = SB.table('assets').select('id,url').eq('content_id', cid).in_('kind', ['render', 'cover']).execute().data
         for r in rows:
             try:
                 SB.storage.from_('renders').remove([storage_path(r['url'])])

@@ -1,6 +1,6 @@
 import os, re, time, shutil, tempfile, datetime as dt
 from .common import (SB, llm, log, setting, set_setting, set_status, bump_fail, request_approval,
-                     poll_telegram, tg_send, tg_video, QuotaExceeded)
+                     poll_telegram, tg_send, tg_video, tg_document, QuotaExceeded)
 from .sources import gather_sources, fetch_news, fetch_wiki_feed, page_exists
 from . import media
 from .publish import step_publish
@@ -190,6 +190,17 @@ def step_research_script(limit=1):  # WF-02
     return done
 
 
+def kirim_sampul(covers, hc):
+    """Kirim gambar sampul terpisah (postingan 4:5 dan cerita 9:16) beserta caption-nya."""
+    try:
+        if covers.get('post'):
+            tg_document(covers['post'], 'SAMPUL POSTINGAN (1080x1350)\n\nCaption postingan:\n' + str(hc.get('post_caption') or hc['captions']['instagram']))
+        if covers.get('story'):
+            tg_document(covers['story'], 'SAMPUL CERITA / SAMPUL REELS (1080x1920)\n\nCaption cerita:\n' + str(hc.get('story_caption') or ''))
+    except Exception as e:
+        log('warn', 'sampul', 'gagal kirim sampul: ' + str(e))
+
+
 def step_produce(limit=1):  # WF-04 + WF-05 (QA)
     items = SB.table('content_items').select('*').eq('status', 'APPROVED_SCRIPT').limit(limit).execute().data
     done = 0
@@ -199,10 +210,12 @@ def step_produce(limit=1):  # WF-04 + WF-05 (QA)
         try:
             s = (SB.table('scripts').select('*').eq('content_id', cid).eq('verdict', 'PASS')
                  .order('version', desc=True).limit(1).execute().data[0])
-            vis = llm('visual_director', {'topic': title, 'pillar': c['pillar'], 'scenes': s['scenes']})['scenes']
+            vd = llm('visual_director', {'topic': title, 'pillar': c['pillar'], 'scenes': s['scenes']})
+            vis = vd['scenes']
             hc = llm('hook_caption', {'topic': title, 'script': s['script']})
             seed = int(cid.replace('-', '')[:6], 16)  # seed sama per video agar gaya kartun konsisten
-            out, used = media.render(s['scenes'], vis, work, seed)
+            out, used, covers = media.render(s['scenes'], vis, work, seed, vd.get('cover_prompt') or '',
+                                             hc.get('cover_title') or hc['titles'][0])
             dur, mb = media.duration(out), os.path.getsize(out) / 1e6
             if not 25 <= dur <= 90 or mb > 45:  # QA otomatis
                 set_status(cid, 'FAILED')
@@ -215,6 +228,13 @@ def step_produce(limit=1):  # WF-04 + WF-05 (QA)
             url = SB.storage.from_('renders').get_public_url(path)
             SB.table('assets').insert({'content_id': cid, 'kind': 'render', 'url': url,
                                        'source': 'ffmpeg', 'license': 'milik sendiri'}).execute()
+            if covers.get('story'):
+                cpath = cid + '/sampul_' + str(int(time.time())) + '.jpg'
+                with open(covers['story'], 'rb') as f:
+                    SB.storage.from_('renders').upload(cpath, f.read(), {'content-type': 'image/jpeg', 'upsert': 'true'})
+                SB.table('assets').insert({'content_id': cid, 'kind': 'cover',
+                                           'url': SB.storage.from_('renders').get_public_url(cpath),
+                                           'source': 'pillow', 'license': 'milik sendiri'}).execute()
             for u in used:  # catat lisensi setiap aset (SOP-04)
                 SB.table('assets').insert({'content_id': cid, 'kind': u['kind'], 'url': u['source'],
                                            'source': u['source'], 'license': u['license']}).execute()
@@ -232,11 +252,13 @@ def step_produce(limit=1):  # WF-04 + WF-05 (QA)
                                            {'text': '🗑 Hapus', 'callback_data': 'del:' + cid}]])
                 if not res.get('ok'):
                     raise RuntimeError('Telegram menolak video: ' + str(res)[:200])
+                kirim_sampul(covers, hc)
                 set_status(cid, 'QA_PASSED')
                 done += 1
                 continue
             set_status(cid, 'QA_PASSED')
             request_approval(cid, 3, title + '\nDurasi ' + str(round(dur)) + ' dtk\n\n' + hc['captions']['youtube'], out)  # Gerbang 3
+            kirim_sampul(covers, hc)
             done += 1
         except QuotaExceeded:
             raise

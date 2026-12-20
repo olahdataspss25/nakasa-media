@@ -1,11 +1,14 @@
 import os, re, glob, base64, time, asyncio, subprocess
 import requests, edge_tts
 from .common import UA, QuotaExceeded
+from .cover import make_cover
 
 VOICE = os.getenv('TTS_VOICE') or 'id-ID-ArdiNeural'
-RATE = os.getenv('TTS_RATE') or '+16%'
-PITCH = os.getenv('TTS_PITCH') or '+14Hz'  # nada suara, contoh '-8Hz' lebih berat, '+6Hz' lebih ringan
+RATE = os.getenv('TTS_RATE') or '+8%'
+PITCH = os.getenv('TTS_PITCH') or '+0Hz'  # nada suara, contoh '-8Hz' lebih berat, '+6Hz' lebih ringan
 TARGET_SEC = float(os.getenv('TARGET_SECONDS') or 60)  # durasi video yang dituju
+COVER_SEC = float(os.getenv('COVER_SEC') or 0.4)  # sampul singkat di awal video (0 = matikan)
+WATERMARK = re.sub(r'[^\w. ]', '', os.getenv('WATERMARK_TEXT') or 'Nakasa.Med') or 'Nakasa.Med'
 VOICE_SHIFT = float(os.getenv('TTS_SHIFT') or 1.0)  # 1.0 = suara asli; 1.10-1.30 membuat suara terdengar lebih kecil (anak)
 CF_ACCOUNT = os.getenv('CLOUDFLARE_ACCOUNT_ID', '')
 CF_TOKEN = os.getenv('CLOUDFLARE_API_TOKEN', '')
@@ -16,7 +19,7 @@ ENC = ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv4
 # Gaya visual seragam: animasi 3D diorama low-poly (bukan foto asli, bukan 2D)
 STYLE = ('stylized 3D render, low-poly diorama style, aerial cinematic view, soft natural lighting, '
          'vibrant clean colors, simple geometric shapes, miniature world look, consistent 3D animation style, '
-         'vertical 9:16 composition, no text, no letters, no numbers, no logos, no watermark, ')
+         'main subject centered in the frame with simple background extending to the edges, no text, no letters, no numbers, no logos, no watermark, ')
 HIGHLIGHT = '&H1AA8F9&'  # kuning-oranye (format ASS: BGR)
 
 
@@ -136,6 +139,13 @@ def headline_filter(txtfile):
             'borderw=6:bordercolor=black:line_spacing=12:x=(w-text_w)/2:y=190')
 
 
+def watermark_filter():
+    # tipis dan kecil di tengah bawah, di atas area yang biasanya tertutup keterangan aplikasi
+    font = ('fontfile=' + FONT + ':') if FONT else ''
+    return ('drawtext=' + font + 'text=' + WATERMARK + ':fontsize=34:fontcolor=white@0.6:'
+            'borderw=2:bordercolor=black@0.35:x=(w-text_w)/2:y=h-215')
+
+
 ORBIT = (os.getenv('ORBIT') or '1') != '0'  # '0' untuk mematikan efek orbit 3D
 
 
@@ -182,19 +192,11 @@ def make_segment(vis, d, out, headline='', kind=0):
         k = kind % 6  # 0-3 gerak biasa, 4-5 orbit 3D (kiri/kanan)
         orbit = ORBIT and k >= 4
         mk = 0 if k >= 4 else k
-        if h >= w * 1.4:
-            # gambar vertikal: tampil penuh seperti video referensi
-            persp = (',' + orbit_filter(k == 4, frames, 130)) if orbit else ''
-            fc = ('[0:v]scale=1620:2880:force_original_aspect_ratio=increase,crop=1620:2880,'
-                  'zoompan=' + motion(mk, frames) + ':d=1:s=1080x1920:fps=30' + persp + extra + ',format=yuv420p[v]')
-        else:
-            # gambar persegi: di tengah atas, latar = gambar yang sama diburamkan
-            persp = (',' + orbit_filter(k == 4, frames, 80)) if orbit else ''
-            fc = ('[0:v]split=2[a][b];'
-                  '[a]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=30:4,eq=brightness=-0.1[bg];'
-                  '[b]scale=1620:1620:force_original_aspect_ratio=increase,crop=1620:1620,'
-                  'zoompan=' + motion(mk, frames) + ':d=1:s=1080x1080:fps=30' + persp + '[fg];'
-                  '[bg][fg]overlay=0:260' + extra + ',format=yuv420p[v]')
+        # LAYAR PENUH 9:16: gambar persegi dipotong bagian tengahnya lalu diperbesar
+        pre = '' if h >= w * 1.4 else 'crop=trunc(ih*9/16/2)*2:ih,'
+        persp = (',' + orbit_filter(k == 4, frames, 130)) if orbit else ''
+        fc = ('[0:v]' + pre + 'scale=1620:2880:flags=lanczos:force_original_aspect_ratio=increase,crop=1620:2880,'
+              'zoompan=' + motion(mk, frames) + ':d=1:s=1080x1920:fps=30' + persp + extra + ',format=yuv420p[v]')
         sh(['ffmpeg', '-y', '-loop', '1', '-framerate', '30', '-t', t, '-i', vis['path'],
             '-filter_complex', fc, '-map', '[v]'] + ENC + [out], cwd=wd)
     else:  # cadangan: latar warna brand
@@ -273,16 +275,16 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 '''
 
 
-def write_ass(path, cues):
+def write_ass(path, cues, off=0.0):
     with open(path, 'w', encoding='utf-8') as f:
         f.write(ASS_HEAD)
         for a, b, c in cues:
-            f.write('Dialogue: 0,%s,%s,Default,,0,0,0,,%s\n' % (ats(a), ats(b), highlight(c)))
+            f.write('Dialogue: 0,%s,%s,Default,,0,0,0,,%s\n' % (ats(a + off), ats(b + off), highlight(c)))
 
 
 def mux(workdir):
     """Gabungkan video + suara + subtitle (+ musik bila ada) menjadi final.mp4."""
-    vf = '[0:v]subtitles=subs.ass[v]'
+    vf = '[0:v]subtitles=subs.ass,' + watermark_filter() + '[v]'
     music = sorted(glob.glob(os.path.join(os.path.dirname(__file__), '..', 'assets', 'music', '*.mp3')))
     cmd = ['ffmpeg', '-y', '-i', 'video.mp4', '-i', 'voice.wav']
     if music:  # musik latar sangat pelan di bawah suara
@@ -296,7 +298,7 @@ def mux(workdir):
     return workdir + '/final.mp4'
 
 
-def render(scenes, visual_plan, workdir, seed=0):
+def render(scenes, visual_plan, workdir, seed=0, cover_prompt='', cover_title=''):
     plan = {v['n']: v for v in visual_plan}
     raw = []
     for i, sc in enumerate(scenes):  # 1) suara untuk tiap adegan
@@ -335,7 +337,34 @@ def render(scenes, visual_plan, workdir, seed=0):
             t += x['d']
     if len(used) < max(1, n_groups // 2):  # terlalu banyak potongan tanpa gambar
         raise RuntimeError('Gambar gagal dibuat: hanya %d dari %d (%s)' % (len(used), n_groups, LAST_IMAGE_ERROR))
+    covers, off = {}, 0.0
+    if cover_title:  # sampul: gambar lucu khusus (cadangan: gambar pertama) + judul + watermark
+        src = None
+        if cover_prompt:
+            try:
+                v = cartoon_image(cover_prompt, workdir + '/cover_src.jpg', seed)
+                src = v['path'] if v else None
+            except QuotaExceeded:
+                src = None
+        if not src and used:
+            src = used[0]['path']
+        if src:
+            covers['story'] = make_cover(src, cover_title, workdir + '/sampul_cerita.jpg', (1080, 1920), WATERMARK)
+            covers['post'] = make_cover(src, cover_title, workdir + '/sampul_postingan.jpg', (1080, 1350), WATERMARK)
+            covers['_src'] = src
+    wavs = [x['wav'] for x in items]
+    if covers and COVER_SEC > 0:  # sampul singkat sebagai bingkai pertama video
+        cseg, csil = workdir + '/cover.mp4', workdir + '/cover.wav'
+        # versi tanpa watermark karena watermark video ditambahkan saat penggabungan akhir
+        make_cover(covers['_src'], cover_title, workdir + '/sampul_video.jpg', (1080, 1920), '')
+        sh(['ffmpeg', '-y', '-loop', '1', '-framerate', '30', '-t', '%.2f' % COVER_SEC, '-i', workdir + '/sampul_video.jpg',
+            '-vf', 'scale=1080:1920,format=yuv420p'] + ENC + [cseg])
+        sh(['ffmpeg', '-y', '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo', '-t', '%.2f' % COVER_SEC, csil])
+        segs.insert(0, cseg)
+        wavs.insert(0, csil)
+        off = COVER_SEC
     concat(segs, workdir + '/video.mp4')
-    concat([x['wav'] for x in items], workdir + '/voice.wav')
-    write_ass(workdir + '/subs.ass', cues)
-    return mux(workdir), used
+    concat(wavs, workdir + '/voice.wav')
+    write_ass(workdir + '/subs.ass', cues, off)
+    covers.pop('_src', None)
+    return mux(workdir), used, covers

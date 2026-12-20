@@ -63,9 +63,12 @@ def publish_youtube(path, p):
 
 def publish_instagram(video_url, p):
     uid, tok = os.environ['IG_USER_ID'], ig_token()
-    c = requests.post(G + '/' + uid + '/media', timeout=60, data={
-        'media_type': 'REELS', 'video_url': video_url, 'share_to_feed': 'true',
-        'caption': (p['caption'] or '') + '\n\n' + tags(p) + '\n\nKonten dibantu AI.', 'access_token': tok}).json()
+    data = {'media_type': 'REELS', 'video_url': video_url, 'share_to_feed': 'true',
+            'caption': (p['caption'] or '') + '\n\n' + tags(p) + '\n\nKonten dibantu AI.', 'access_token': tok}
+    cov = SB.table('assets').select('url').eq('content_id', p['content_id']).eq('kind', 'cover').limit(1).execute().data
+    if cov:  # sampul Reels dari gambar sampul buatan sendiri
+        data['cover_url'] = cov[0]['url']
+    c = requests.post(G + '/' + uid + '/media', timeout=60, data=data).json()
     if 'id' not in c:
         raise RuntimeError('IG gagal membuat kontainer: ' + str(c))
     for _ in range(40):  # tunggu Instagram selesai memproses video
