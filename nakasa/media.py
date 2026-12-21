@@ -4,8 +4,8 @@ from .common import UA, QuotaExceeded
 from .cover import make_cover
 
 VOICE = os.getenv('TTS_VOICE') or 'id-ID-ArdiNeural'
-RATE = os.getenv('TTS_RATE') or '+8%'
-PITCH = os.getenv('TTS_PITCH') or '+0Hz'  # nada suara, contoh '-8Hz' lebih berat, '+6Hz' lebih ringan
+RATE = os.getenv('TTS_RATE') or '+15%'
+PITCH = os.getenv('TTS_PITCH') or '+8Hz'  # nada suara, contoh '-8Hz' lebih berat, '+6Hz' lebih ringan
 TARGET_SEC = float(os.getenv('TARGET_SECONDS') or 60)  # durasi video yang dituju
 COVER_SEC = float(os.getenv('COVER_SEC') or 0.4)  # sampul singkat di awal video (0 = matikan)
 WATERMARK = re.sub(r'[^\w. ]', '', os.getenv('WATERMARK_TEXT') or 'Nakasa.Med') or 'Nakasa.Med'
